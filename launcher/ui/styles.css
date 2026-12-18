@@ -1240,3 +1240,10 @@ body{background:#11111b}
 #manage-game{border:0;box-shadow:none}
 #manage-game:focus-visible{outline:2px solid #ceb8ff;outline-offset:-3px}
 #dismiss{border:0}
+.language,#machine header .language{background:#262330;color:#fff;border:1px solid #ffffff36;border-radius:18px;padding:7px 12px;font:inherit;font-size:16px;cursor:pointer;max-width:170px;margin:0 0 0 auto;width:auto;flex-shrink:0}
+#machine header{gap:10px}#machine header .language{font-size:14px}
+#machine header strong{font-size:clamp(15px,2.5vw,22px)}
+#machine header #dismiss{flex-shrink:0}
+html[lang=en] .panel-tools{flex-wrap:wrap}
+html[lang=en] #tab-f10{gap:14px;padding-left:20px;font-size:20px;white-space:nowrap}
+#machine #save-machine{flex-shrink:0}

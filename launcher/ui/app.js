@@ -323,7 +323,8 @@
     document.querySelector('[data-cat=all]').textContent='Все ('+state.f10.length+')';
 
     const items = state.f10.filter((opt) => {
-      const meta = RU_F10[opt.key];
+      const base=RU_F10[opt.key];
+      const meta = document.documentElement.lang==='en' ? [opt.label||opt.key.replaceAll('_',' '),opt.comment||'',base?.[2]||opt.section] : base;
       const cat = meta ? meta[2] : (opt.section === 'picture' ? 'picture' : 'world');
       if (state.f10Cat !== 'all' && !query && cat !== state.f10Cat) return false;
       if (onlyChanged && opt.value === 'default') return false;
@@ -346,7 +347,8 @@
     list.className = 'row-list';
 
     for (const opt of items) {
-      const meta = RU_F10[opt.key];
+      const base=RU_F10[opt.key];
+      const meta = document.documentElement.lang==='en' ? [opt.label||opt.key.replaceAll('_',' '),opt.comment||'',base?.[2]||opt.section] : base;
       const title = meta ? meta[0] : opt.key;
       const desc = meta ? meta[1] : (opt.comment || opt.key);
       const modified = opt.value !== 'default';
@@ -563,7 +565,7 @@
       items: [
         { k: 'smart_barriers', t: 'Smart Enhanced Barriers', d: 'Фильтрация лишних UAV/RAR-барьеров и точный скоуп переходов', type: 'bool' },
         { k: 'pingpong_scratch', t: 'Ping-Pong Scratch буферы', d: 'Убирает VS→CS простои на чётных батчах меш-шейдеров', type: 'bool' },
-        { k: 'heap_scatter', t: 'GPU Heap Scatter', d: 'Ускорение загрузки буферов (срезает ~10 мс CPU)', type: 'bool' },
+        { k: 'heap_scatter', t: 'GPU Heap Scatter', d: 'Ускорение загрузки буферов', type: 'bool' },
         { k: 'async_compute', t: 'Async Compute очередь', d: 'Параллельная очередь вычислений', type: 'bool' },
         { k: 'submit_ahead', t: 'Асинхронная отправка (Submit Ahead)', d: 'Упреждающая отправка командных списков', type: 'bool' },
         { k: 'defer_lists', t: 'Многопоточная трансляция (Defer Lists)', d: 'Распараллеливание списков на 8 потоков', type: 'bool' },
@@ -729,6 +731,14 @@
 
 
   const el=id=>document.getElementById(id),form=el('machine'),fields=form.elements;
+  const language=document.documentElement.dataset.language||'auto';
+  for(const chooser of document.querySelectorAll('.language')){
+    chooser.value=language;
+    chooser.onchange=async()=>{
+      try{await invoke('language',{mode:chooser.value});location.reload()}
+      catch(e){chooser.value=language;showToast(e.message)}
+    };
+  }
   const fit=()=>{const k=Math.min(innerWidth/1563,innerHeight/1006);for(const box of document.querySelectorAll('.shell,.backdrop'))box.style.transform='translate(-50%,-50%) scale('+k+')'};
   fit();addEventListener('resize',fit);
   el('btn-max').onclick=()=>invoke('window_max');
@@ -778,7 +788,7 @@
     const g=a?.gpu;
     const engine=document.querySelector('#panel-engine .panel-sub');
     if(engine && c.mode!=='custom')engine.textContent='Для ручной настройки рендера выберите пользовательский профиль внизу слева. Звук и ввод доступны во всех профилях.';
-    el('hardware').textContent=h.cpu+' · '+h.cores+' ядер / '+h.threads+' потоков · RAM '+h.ram+' МиБ · Windows '+h.os+'\n'+(g?g.name+' · '+g.arch+' · '+g.vram+' МиБ · '+(g.bandwidth?Math.round(g.bandwidth/1000)+' ГБ/с · ':'')+g.driver:'—')+'\nИгра '+(h.storage[0]?.type||'—')+' · Кэш '+(h.storage[1]?.type||'—')+' · Экран '+h.width+'×'+h.height;
+    el('hardware').textContent=h.cpu+' · '+h.cores+' ядер / '+h.threads+' потоков · RAM '+h.ram+' МиБ · Windows '+h.os+'\n'+(g?g.name+' · '+g.arch+' · '+g.vram+' МиБ'+(g.bandwidth?' · '+Math.round(g.bandwidth/1000)+' ГБ/с':'')+(g.driver?' · '+g.driver:''):'—')+'\nИгра '+(h.storage[0]?.type||'—')+' · Кэш '+(h.storage[1]?.type||'—')+' · Экран '+h.width+'×'+h.height;
     el('resolved').textContent=error||('Профиль · CPU '+a.cpu+' · Mesh '+a.mesh+' · '+(a.scale==='F10'?'F10':a.resolution+' · '+a.scale+' · '+a.workers+' потоков')+'\nВозможное ограничение · '+a.limit);
     document.querySelector('.hw-line:last-child .hw-v').textContent=fields.mode.selectedOptions[0]?.text||'Профиль';
     el('hero-subtitle').textContent='Xbox Series S Recomp · '+(a&&a.scale!=='F10'?a.resolution.replace('x','×'):'F10')+' · Нативный ПК-ввод';

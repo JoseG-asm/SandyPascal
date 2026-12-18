@@ -74,7 +74,13 @@ pub fn resolve(root: &Path, manual: &str) -> PathBuf {
     if p.is_absolute() && p.join(EXE).is_file() {
         return p;
     }
-    for parent in root.ancestors().take(3) {
+    for parent in root.ancestors().take(3).chain(
+        std::env::var_os("SP_BUNDLE_DIR")
+            .as_deref()
+            .map(Path::new)
+            .into_iter()
+            .flat_map(|p| p.ancestors().take(3)),
+    ) {
         for d in [parent.join("Game"), parent.to_owned()] {
             if d.join(EXE).is_file() {
                 return d;

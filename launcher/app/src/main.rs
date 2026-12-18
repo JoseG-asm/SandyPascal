@@ -4,6 +4,7 @@
 mod ini;
 mod portable;
 mod discovery;
+mod language;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -328,6 +329,7 @@ fn handle_api(
     control_flow: &mut ControlFlow,
 ) -> Result<Value, String> {
     match cmd {
+        "language" => language::save(paths,payload),
         "pick_game" => {
             use windows_sys::Win32::UI::Controls::Dialogs::*;
             use std::os::windows::ffi::OsStringExt;
@@ -476,19 +478,22 @@ fn main() {
 
     apply_win11_obsidian_frame(&window);
 
+    let ui_root=paths.local_root.clone();
     let webview = WebViewBuilder::new()
         .with_background_color((7, 7, 9, 255))
         .with_custom_protocol("sandypascal".into(), move |_id, request| {
             let path = request.uri().path();
+            let localized=language::asset(&ui_root,path);
             let (mime, body): (&str, &[u8]) = match path {
-                "/" | "/index.html" => ("text/html; charset=utf-8", HTML_INDEX),
+                "/" | "/index.html" => ("text/html; charset=utf-8", localized.as_bytes()),
                 "/styles.css" => ("text/css; charset=utf-8", CSS_STYLES),
-                "/app.js" => ("application/javascript; charset=utf-8", JS_APP),
+                "/app.js" => ("application/javascript; charset=utf-8", localized.as_bytes()),
                 "/logo.jpg" => ("image/jpeg", IMG_LOGO),
                 "/backdrop.jpg" => ("image/png", IMG_BACKDROP),
                 _ => ("text/plain; charset=utf-8", b"Not Found"),
             };
             Response::builder()
+                .header("Cache-Control","no-store")
                 .header(CONTENT_TYPE, mime)
                 .body(body.to_vec().into())
                 .unwrap()
@@ -514,7 +519,8 @@ fn main() {
                     let id = req.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
                     let cmd = req.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
                     let payload = req.get("payload").cloned().unwrap_or(Value::Null);
-                    let response = match handle_api(cmd, &payload, &paths, &window, control_flow) {
+                    let result=handle_api(cmd, &payload, &paths, &window, control_flow);
+                    let response = match language::localized(&paths.local_root,cmd,result) {
                         Ok(data) => json!({ "id": id, "ok": true, "data": data }),
                         Err(err) => json!({ "id": id, "ok": false, "error": err }),
                     };

@@ -5,6 +5,7 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct F10Option {
+    pub label:String,
     pub key: String,
     pub section: String,
     pub value: String,
@@ -37,7 +38,7 @@ pub fn parse_settings_ini(path:&Path)->Vec<F10Option>{
         let values:Vec<String>=std::iter::once("default").chain(s.choices.iter().map(|c|c.text)).map(str::to_owned).collect();
         let selected=if s.at_launch(){size.trim()}else{saved.get(s.key).copied().unwrap_or("default")};
         F10Option{
-            key:s.key.into(),
+            label:s.label.into(),key:s.key.into(),
             section:match s.page{settings::Page::Picture=>"picture",settings::Page::Untested=>"untested"}.into(),
             value:if values.iter().any(|v|v==selected){selected.into()}else{"default".into()},
             values,comment:s.about.into(),env_var:s.env.map(str::to_owned),

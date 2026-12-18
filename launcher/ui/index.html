@@ -23,7 +23,7 @@
         <span class="brand-sub">SandyPascal</span>
       </div>
       <div class="titlebar-spacer" data-drag></div>
-      <div class="titlebar-status" id="header-pill" data-drag>
+      <select class="language" aria-label="Язык"><option value="auto">Системный</option><option value="en">English</option><option value="ru">Русский</option></select><div class="titlebar-status" id="header-pill" data-drag>
         <span class="dot" id="header-dot"></span>
         <span id="header-status-text">Готово</span>
       </div>
@@ -238,7 +238,7 @@
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <dialog id="profile"><form id="machine">
-<header><strong id="profile-title">Оборудование и профиль</strong><button type="button" id="dismiss" aria-label="Закрыть">×</button></header>
+<header><strong id="profile-title">Оборудование и профиль</strong><select class="language" aria-label="Язык"><option value="auto">Системный</option><option value="en">English</option><option value="ru">Русский</option></select><button type="button" id="dismiss" aria-label="Закрыть">×</button></header>
 <p class="full" id="setup-help">Проверьте найденный путь или выберите game_scarlett_master.exe вручную. Для первого запуска оставьте автоматические настройки.</p><div id="hardware">Определяем оборудование…</div>
 <label class="full">Папка игры или game_scarlett_master.exe<input name="game" list="game-options" placeholder="Автопоиск на локальных дисках"></label><datalist id="game-options"></datalist><button type="button" id="find-game">Повторить поиск</button><button type="button" id="pick-game">Выбрать файл…</button><span class="full" id="game-result"></span>
 <label>Видеокарта<select name="gpu"></select></label>

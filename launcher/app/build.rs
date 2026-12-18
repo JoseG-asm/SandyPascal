@@ -3,6 +3,7 @@ extern crate self as larp_game;
 #[path="../../runtime/crates/larp-game/src/settings.rs"] mod settings;
 #[path="../../runtime/crates/larp-hle/src/settings/file.rs"] mod file;
 fn main() {
+    println!("cargo:rerun-if-changed=../ui/en.json");
     println!("cargo:rerun-if-changed=../../runtime/crates/larp-game/src/settings.rs");
     println!("cargo:rerun-if-changed=../../runtime/crates/larp-hle/src/settings/file.rs");
     let defaults = file::default_text();
