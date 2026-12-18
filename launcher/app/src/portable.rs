@@ -1,0 +1,329 @@
+use super::*;
+use std::time::Duration;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+type Res<T> = Result<T, String>;
+fn json_file(path: PathBuf) -> Value {
+    fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null)
+}
+pub fn init(p: &Paths) {
+    let _ = fs::create_dir_all(p.local_root.join("logs"));
+    if let Some(dir) = p.settings_ini.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if !p.settings_ini.exists() {
+        if let Ok(mut f)=File::create_new(&p.settings_ini){
+            use std::io::Write;
+            let _=f.write_all(ini::DEFAULTS.as_bytes());
+        }
+    }
+    if !p.bindings_ini.exists() {
+        let _ = fs::copy(p.vodka_dir.join("bindings.ini"), &p.bindings_ini);
+    }
+}
+fn number(v: &Value) -> u64 {
+    v.as_u64().unwrap_or(0)
+}
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
+}
+pub fn machine() -> String {
+    let id = std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_default();
+    let name = std::env::var("COMPUTERNAME").unwrap_or_default();
+    format!(
+        "profile-{:016x}.json",
+        id.bytes()
+            .chain(name.bytes())
+            .fold(0xcbf29ce484222325u64, |h, x| (h ^ x as u64)
+                .wrapping_mul(1099511628211))
+    )
+}
+fn config(p: &Paths) -> Value {
+    let v = json_file(p.local_root.join(machine()));
+    if v.is_object() {
+        v
+    } else {
+        json!({"mode":"auto","gpu":"auto","mesh":"auto","cpu":"auto","game":""})
+    }
+}
+pub fn attached(p:&Paths)->bool{
+    let cfg=config(p);
+    let path=discovery::input(text(&cfg["game"]));
+    cfg["confirmed"]==true && path.is_absolute() && path.join(discovery::EXE).is_file()
+}
+pub fn game(p: &Paths) -> PathBuf {
+    discovery::resolve(&p.game_root,text(&config(p)["game"]))
+}
+fn supported(g: &Value) -> bool {
+    g["dx12"] == true && g["wave"] == true && number(&g["sm"]) >= 102
+}
+fn architecture(s: &str) -> &'static str {
+    for (k, a) in [
+        ("GTX 10", "Pascal"),
+        ("GTX 16", "Turing"),
+        ("RTX 20", "Turing"),
+        ("RTX 30", "Ampere"),
+        ("RTX 40", "Ada"),
+        ("RTX 50", "Blackwell"),
+        ("RX 5", "RDNA"),
+        ("RX 6", "RDNA 2"),
+        ("RX 7", "RDNA 3"),
+        ("RX 9", "RDNA 4"),
+        ("Arc(TM) A", "Alchemist"),
+        ("Arc(TM) B", "Battlemage"),
+    ] {
+        if let Some((_, tail)) = s.split_once(k) {
+            if !k.starts_with("RX") || tail.bytes().take_while(u8::is_ascii_digit).count() == 3 {
+                return a;
+            }
+        }
+    }
+    "—"
+}
+fn resolve(mode: &str, can: bool, kind: &str) -> Res<&'static str> {
+    match (mode, can) {
+        ("auto" | "native", true) => Ok("native"),
+        ("auto" | "emulated", _) => Ok("emulated"),
+        _ => Err(format!("{kind} Native недоступен. Выберите Auto.")),
+    }
+}
+pub struct Plan(Value);
+fn derive(h: &Value, c: &Value) -> Res<Value> {
+    if h["avx"] != true {
+        return Err("Для AOT нужны AVX, SSE4.2 и поддержка ОС".into());
+    }
+    let list = h["gpus"].as_array().ok_or("Нет списка GPU")?;
+    let g = list
+        .iter()
+        .filter(|g| supported(g) && (c["gpu"] == "auto" || c["gpu"] == g["id"]))
+        .max_by_key(|g| {
+            (
+                g["uma"] == false,
+                g["mesh"] == true,
+                number(&g["bandwidth"]),
+                number(&g["vram"]),
+                number(&g["sm"]),
+            )
+        })
+        .ok_or("Нет подходящего GPU с SM 6.6, WaveOps и Enhanced Barriers")?;
+    let cpu = resolve(text(&c["cpu"]), h["native"] == true, "CPU")?;
+    let mesh = resolve(text(&c["mesh"]), g["mesh"] == true, "Mesh")?;
+    let cores = number(&h["cores"]).max(1);
+    let threads = number(&h["threads"]).max(1);
+    let limited = cores <= 4 || number(&h["mhz"]) < 2200 || cpu == "emulated";
+    let bw = number(&g["bandwidth"]);
+    let low = (bw > 0 && bw < 100000)
+        || number(&h["ram"]) < 12000
+        || g["uma"] == true
+        || number(&g["vram"]) < 6000;
+    let mode = text(&c["mode"]);
+    let scale = match mode {
+        "performance" => "balanced",
+        "quality" => "native",
+        "balance" => "quality",
+        "custom" => "F10",
+        "auto" if low => "balanced",
+        "auto" if mesh == "emulated" || number(&g["vram"]) < 10000 => "quality",
+        "auto" => "native",
+        _ => return Err("Неизвестный режим".into()),
+    };
+    let w = number(&h["width"]);
+    let y = number(&h["height"]);
+    let res = [
+        "2560x1600",
+        "2560x1440",
+        "1920x1200",
+        "1920x1080",
+        "1680x1050",
+        "1664x936",
+        "1280x800",
+        "1280x720",
+    ]
+    .into_iter()
+    .filter_map(|s| {
+        let (a, b) = s.split_once('x')?;
+        let x = a.parse::<u64>().ok()?;
+        let z = b.parse::<u64>().ok()?;
+        (x <= w && z <= y).then_some(((x * y).abs_diff(w * z) * 1000 / z, s))
+    })
+    .min_by_key(|p| p.0)
+    .map(|p| p.1)
+    .unwrap_or("1280x720");
+    Ok(
+        json!({"gpu":g,"cpu":cpu,"mesh":mesh,"workers":threads.saturating_sub(if limited{3}else{2}).clamp(1,24).min(cores),"world":if limited{1}else{(cores/4).clamp(1,4)},"disk":if h["storage"][0]["type"]=="HDD"&&number(&h["ram"])>=24000{2}else{1},"resolution":res,"scale":scale,"limit":if low{"Память"}else if limited{"CPU / AOT"}else if mesh=="emulated"{"Mesh"}else{"—"}}),
+    )
+}
+pub fn platform(p: &Paths) -> Res<Value> {
+    let out = Command::new(p.game_root.join("sp-probe.exe"))
+        .arg(game(p))
+        .arg(&p.local_root)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("sp-probe.exe · {e}"))?;
+    let mut h: Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("Ошибка проверки GPU · {e}"))?;
+    let mut seen = HashMap::new();
+    for g in h["gpus"].as_array_mut().ok_or("DXGI недоступен")? {
+        let key = format!(
+            "{:x}-{:x}-{:x}",
+            number(&g["vendor"]),
+            number(&g["device"]),
+            number(&g["sub"])
+        );
+        let i = seen.entry(key.clone()).or_insert(0);
+        g["id"] = json!(format!("{key}-{i}"));
+        *i += 1;
+        g["arch"] = json!(architecture(text(&g["name"])));
+        g["supported"] = json!(supported(g));
+    }
+    let c = config(p);
+    let plan = derive(&h, &c);
+    Ok(
+        json!({"hardware":h,"config":c,"game":game(p),"plan":plan.as_ref().ok(),"error":plan.as_ref().err()}),
+    )
+}
+pub fn save(p: &Paths, c: &Value) -> Res<Value> {
+    let mut normalized=c.clone();
+    let path=discovery::input(text(&c["game"]));
+    if path.as_os_str().is_empty(){return Err("Найдите игру или выберите game_scarlett_master.exe".into())}
+    normalized["confirmed"]=json!(true);
+    {
+        if !path.is_absolute(){return Err("Укажите полный путь к папке игры или game_scarlett_master.exe".into())}
+        discovery::validate(&path)?;
+    }
+    normalized["game"]=json!(path);
+    let c=&normalized;
+    let h = platform(p)?;
+    derive(&h["hardware"], c)?;
+    let f = p.local_root.join(machine());
+    let t = f.with_extension("tmp");
+    fs::write(&t, c.to_string())
+        .and_then(|_| fs::rename(t, f))
+        .map_err(|e| e.to_string())?;
+    platform(p)
+}
+pub fn plan(p: &Paths) -> Res<Plan> {
+    let v = platform(p)?;
+    let a = derive(&v["hardware"], &v["config"])?;
+    if !p.vodka_dir.join("shader-replace").is_dir() {
+        return Err("В runtime отсутствует shader-replace".into());
+    }
+    let out = Command::new(p.vodka_dir.join("vodka.exe"))
+        .current_dir(&p.vodka_dir)
+        .arg("sp-protocol")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("runtime · {e}"))?;
+    if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "sp-runtime-1" {
+        return Err("Версия runtime несовместима".into());
+    }
+    Ok(Plan(a))
+}
+pub fn cache(p: &Paths, plan: &Plan) -> PathBuf {
+    let v = &plan.0;
+    p.local_root.join("cache").join(format!(
+        "v1-{}-{}-{}-{}",
+        text(&v["gpu"]["id"]),
+        text(&v["gpu"]["driver"]),
+        text(&v["cpu"]),
+        text(&v["mesh"])
+    ))
+}
+pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
+    let a = &plan.0;
+    cmd.env("SP_CPU", text(&a["cpu"]))
+        .env("SP_MESH", text(&a["mesh"]))
+        .env("SP_LUID", text(&a["gpu"]["luid"]))
+        .env("SP_TELEMETRY", p.local_root.join("status.json"));
+    if a["scale"]=="F10"{
+        if let Some(r)=ini::parse_settings_ini(&p.settings_ini).into_iter().find(|r|r.key=="resolution" && r.value!="default"){cmd.env("LARP_RESOLUTION",r.value);}
+    }else{
+        cmd.env("LARP_PIPELINE_WORKERS", a["workers"].to_string())
+            .env("LARP_IN_WORLD_PIPELINE_WORKERS", a["world"].to_string())
+            .env("LARP_DSTORAGE_CACHE_GB", a["disk"].to_string())
+            .env("LARP_RESOLUTION", text(&a["resolution"]));
+        if p.vodka_dir.join("fsr").is_dir() {
+            cmd.env("LARP_UPSCALER", "fsr")
+                .env("LARP_UPSCALER_SCALE", text(&a["scale"]));
+        }
+    }
+    Ok(())
+}
+pub fn snapshot(p: &Paths) -> Value {
+    let f = p.local_root.join("status.json");
+    let ids = find_pids("vodka.exe");
+    let mut v = json_file(f.clone());
+    if v["schema"] == 1
+        && v["pid"] == json_file(p.local_root.join("session.json"))
+        && ids.contains(&(number(&v["pid"]) as u32))
+        && fs::metadata(f)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|d| d < Duration::from_secs(5))
+    {
+        crate::scene::merge(&mut v,&p.local_root);
+        v["game_running"] = json!(true);
+        v
+    } else {
+        json!({"game_running":false,"busy":!ids.is_empty()})
+    }
+}
+pub fn close(p: &Paths) -> Res<Value> {
+    unsafe extern "system" fn visit(hwnd: windows_sys::Win32::Foundation::HWND, id: isize) -> i32 {
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == id as u32
+                && IsWindowVisible(hwnd) != 0
+                && PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0
+            {
+                return 0;
+            }
+        }
+        1
+    }
+    let id = number(&snapshot(p)["pid"]);
+    if id == 0 {
+        return Err("Нет активного сеанса".into());
+    }
+    if unsafe { EnumWindows(Some(visit), id as isize) } != 0 {
+        return Err("Окно не найдено".into());
+    }
+    Ok(json!({"requested":true}))
+}
+#[test]
+fn modes() {
+    for cpu in [true, false] {
+        for mesh in [true, false] {
+            let h = json!({"avx":true,"native":cpu,"gpus":[{"dx12":true,"wave":true,"sm":102,"mesh":mesh}]});
+            let mut c = json!({"mode":"auto","cpu":"auto","mesh":"auto","gpu":"auto"});
+            let a = derive(&h, &c).unwrap();
+            assert_eq!(a["cpu"] == "native", cpu);
+            assert_eq!(a["mesh"] == "native", mesh);
+            c["mesh"] = json!("native");
+            assert_eq!(derive(&h, &c).is_ok(), mesh);
+            c["cpu"] = json!("native");
+            c["mesh"] = json!("emulated");
+            assert_eq!(derive(&h, &c).is_ok(), cpu);
+        }
+    }
+}
+
+#[test]
+fn rejects_unsupported_choices() {
+    let mut h = json!({"native":false,"avx":true,"gpus":[{"id":"a","dx12":true,"wave":true,"sm":102,"mesh":false,"vram":4096},{"id":"b","dx12":true,"wave":true,"sm":103,"mesh":true,"vram":8192}]});
+    let mut c = json!({"mode":"auto","gpu":"auto","cpu":"auto","mesh":"auto"});
+    assert_eq!(derive(&h, &c).unwrap()["gpu"]["id"], "b");
+    c["gpu"] = json!("a");
+    assert_eq!(derive(&h, &c).unwrap()["mesh"], "emulated");
+    c["gpu"] = json!("missing");
+    assert!(derive(&h, &c).is_err());
+    c["gpu"] = json!("auto");
+    h["avx"] = json!(false);
+    assert!(derive(&h, &c).is_err());
+}
+
+pub fn custom(p:&Paths)->bool{ config(p)["mode"]=="custom" }

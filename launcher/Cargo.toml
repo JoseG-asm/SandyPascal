@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["rpc", "app"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

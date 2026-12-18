@@ -1,0 +1,27 @@
+#![allow(dead_code)]
+extern crate self as larp_game;
+#[path="../../runtime/crates/larp-game/src/settings.rs"] mod settings;
+#[path="../../runtime/crates/larp-hle/src/settings/file.rs"] mod file;
+fn main() {
+    println!("cargo:rerun-if-changed=../../runtime/crates/larp-game/src/settings.rs");
+    println!("cargo:rerun-if-changed=../../runtime/crates/larp-hle/src/settings/file.rs");
+    let defaults = file::default_text();
+    std::fs::write(std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("f10.ini"),defaults).unwrap();
+    println!("cargo:rerun-if-changed=../assets/icon.ico");
+    println!("cargo:rerun-if-changed=../assets/logo.jpg");
+    println!("cargo:rerun-if-changed=../assets/reference.png");
+    println!("cargo:rerun-if-changed=../ui/index.html");
+    println!("cargo:rerun-if-changed=../ui/styles.css");
+    println!("cargo:rerun-if-changed=../ui/app.js");
+
+    #[cfg(target_os = "windows")]
+    {
+        println!("cargo:rustc-link-lib=advapi32");
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon("../assets/icon.ico");
+        res.set("ProductName", "GTA 6 - SandyPascal");
+        res.set("FileDescription", "GTA 6 - SandyPascal Launcher");
+        res.set("LegalCopyright", "SandyPascal");
+        let _ = res.compile();
+    }
+}

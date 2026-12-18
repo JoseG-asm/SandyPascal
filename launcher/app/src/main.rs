@@ -1,0 +1,530 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#[path="../../scene.rs"] mod scene;
+
+mod ini;
+mod portable;
+mod discovery;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use tao::dpi::LogicalSize;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::platform::windows::WindowExtWindows;
+use tao::window::WindowBuilder;
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use wry::http::{Response, header::CONTENT_TYPE};
+use wry::WebViewBuilder;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+const HTML_INDEX: &[u8] = include_bytes!("../../ui/index.html");
+const CSS_STYLES: &[u8] = include_bytes!("../../ui/styles.css");
+const JS_APP: &[u8] = include_bytes!("../../ui/app.js");
+const IMG_LOGO: &[u8] = include_bytes!("../../assets/logo.jpg");
+const IMG_BACKDROP: &[u8] = include_bytes!("../../assets/reference.png");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct EngineConfig {
+    close_on_launch: bool,
+    async_compute: bool,
+    submit_ahead: bool,
+    defer_lists: bool,
+    thin_submit_ahead: bool,
+    heap_scatter: bool,
+    smart_barriers: bool,
+    pingpong_scratch: bool,
+    audio_lock: bool,
+    audio_buffer_ms: u32,
+    xma_hold_ms: u32,
+    dsp_mode: String,
+    title_priority_max: i32,
+    disable_ecoqos: bool,
+    skip_shadow_mesh: String,
+    mouse_smooth_ms: u32,
+    prompts: String,
+    rain_fix: bool,
+    ambient: String,
+    ambient_chroma_scrub: bool,
+    driver_cache_trim: bool,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            close_on_launch: false,
+            async_compute: true,
+            submit_ahead: true,
+            defer_lists: true,
+            thin_submit_ahead: true,
+            heap_scatter: true,
+            smart_barriers: true,
+            pingpong_scratch: true,
+            audio_lock: true,
+            audio_buffer_ms: 120,
+            xma_hold_ms: 250,
+            dsp_mode: "async".to_owned(),
+            title_priority_max: 1,
+            disable_ecoqos: true,
+            skip_shadow_mesh: "off".to_owned(),
+            mouse_smooth_ms: 12,
+            prompts: "keys".to_owned(),
+            rain_fix: true,
+            ambient: "0.60".to_owned(),
+            ambient_chroma_scrub: true,
+            driver_cache_trim: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Paths {
+    game_root: PathBuf,
+    vodka_dir: PathBuf,
+    local_root: PathBuf,
+    settings_ini: PathBuf,
+    bindings_ini: PathBuf,
+    latest_log: PathBuf,
+    engine_cfg: PathBuf,
+}
+
+impl Paths {
+    fn detect() -> Self {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let game_root = exe_dir.clone();
+        let vodka_dir = exe_dir.join("runtime");
+        let local_root = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("SandyPascalEdition");
+        let title_data = local_root.join("data").join("7952987A");
+
+
+        Self {
+            game_root,
+            vodka_dir,
+            settings_ini: title_data.join("settings.ini"),
+            bindings_ini: title_data.join("bindings-gtav.ini"),
+            latest_log: local_root.join("logs").join("latest.log"),
+            engine_cfg: local_root.join(format!("engine-{}",portable::machine())),
+            local_root,
+        }
+    }
+}
+
+fn load_engine(paths: &Paths) -> EngineConfig {
+    fs::read_to_string(&paths.engine_cfg)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn find_pids(exe_name: &str) -> Vec<u32> {
+    let target = exe_name.to_ascii_lowercase();
+    let mut pids = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return pids;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
+                if name == target {
+                    pids.push(entry.th32ProcessID);
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    pids
+}
+
+fn read_snapshot(paths:&Paths)->Value {
+    let mut v=portable::snapshot(paths);
+    v["runtime_present"]=json!(paths.vodka_dir.join("vodka.exe").is_file()&&paths.vodka_dir.join("D3D12/D3D12Core.dll").is_file()&&paths.vodka_dir.join("shader-replace").is_dir());
+    let dir=portable::game(paths);
+    v["game_present"]=json!(dir.join(discovery::EXE).is_file());
+    v["game_path"]=json!(dir);
+    v["search"]=discovery::status();
+    v["attached"]=json!(portable::attached(paths));
+
+    v
+}
+
+fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
+    let Ok(mut f) = File::open(path) else {
+        return vec!["Лог пока пуст. Запустите игру, чтобы увидеть события.".into()];
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(48 * 1024);
+    let _ = f.seek(SeekFrom::Start(start));
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let all: Vec<String> = text.lines().map(|l| l.to_owned()).collect();
+    let skip = all.len().saturating_sub(max_lines);
+    all.into_iter().skip(skip).collect()
+}
+
+fn launch_game(paths: &Paths) -> Result<Value, String> {
+    if !find_pids("vodka.exe").is_empty() {
+        return Err("Игра уже запущена.".to_owned());
+    }
+    if !portable::attached(paths){return Err("Подтвердите папку игры в профиле".into())}
+    let dir=portable::game(paths);
+    discovery::validate(&dir)?;
+    let plan=portable::plan(paths)?;
+    let vodka_exe=paths.vodka_dir.join("vodka.exe");
+    if !vodka_exe.exists() {
+        return Err(format!("Не найден бинарь: {}", vodka_exe.display()));
+    }
+    let title_exe = dir.join(discovery::EXE);
+    if !title_exe.exists() {
+        return Err(format!("Не найден образ игры: {}", title_exe.display()));
+    }
+    let cache_dir = portable::cache(paths,&plan);
+    let data_dir = paths.local_root.join("data");
+    let logs_dir = paths.local_root.join("logs");
+    for d in [&cache_dir, &data_dir, &logs_dir] {
+        let _ = fs::create_dir_all(d);
+    }
+
+    let eng = load_engine(paths);
+
+    let log_file = File::create(&paths.latest_log)
+        .map_err(|e| format!("Не удалось создать latest.log: {e}"))?;
+    let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
+
+    let b = |v: bool| if v { "1" } else { "0" };
+    let mut cmd = Command::new(&vodka_exe);
+    cmd.current_dir(&paths.vodka_dir)
+        .args(["run"])
+        .arg(&title_exe)
+        .args(["--execute", "--console", "series-s"])
+        .env("LARP_GAME_DIR", &dir)
+        .env("LARP_CACHE_DIR", &cache_dir)
+        .env("LARP_DATA_DIR", &data_dir)
+        .env("VODKA_LOG_DIR", &logs_dir)
+        .env("LARP_SHADER_REPLACE", paths.vodka_dir.join("shader-replace"))
+        .env("LARP_FSR_PATH", paths.vodka_dir.join("fsr"))
+        .env("LARP_ASYNC_COMPUTE", b(eng.async_compute))
+        .env("LARP_SUBMIT_AHEAD", b(eng.submit_ahead))
+        .env("LARP_DEFER_LISTS", b(eng.defer_lists))
+        .env("LARP_THIN_SUBMIT_AHEAD", b(eng.thin_submit_ahead))
+        .env("LARP_HEAP_SCATTER", b(eng.heap_scatter))
+        .env("LARP_SMART_BARRIERS", b(eng.smart_barriers))
+        .env("LARP_PINGPONG_SCRATCH", b(eng.pingpong_scratch))
+        .env("LARP_AUDIO_LOCK", b(eng.audio_lock))
+        .env("LARP_AUDIO_BUFFER_MS", eng.audio_buffer_ms.to_string())
+        .env("LARP_XMA_HOLD_MS", eng.xma_hold_ms.to_string())
+        .env("LARP_XMA_REFILL", "1")
+        .env("LARP_DSP_MODE", &eng.dsp_mode)
+        .env("LARP_TITLE_PRIORITY_MAX", eng.title_priority_max.to_string())
+        .env("LARP_DISABLE_ECOQOS", b(eng.disable_ecoqos))
+        .env("LARP_DRIVER_CACHE_TRIM", b(eng.driver_cache_trim))
+        .env("LARP_SKIP_SHADOW_MESH", &eng.skip_shadow_mesh)
+        .env("LARP_MNK", "1")
+        .env("LARP_MNK_BINDINGS", &paths.bindings_ini)
+        .env("LARP_MOUSE_SMOOTH_MS", eng.mouse_smooth_ms.to_string())
+        .env("LARP_PROMPTS", &eng.prompts)
+        .env("LARP_AMBIENT", &eng.ambient)
+        .env("LARP_AMBIENT_CHROMA_SCRUB", b(eng.ambient_chroma_scrub))
+        .env("LARP_RAIN_FIX", b(eng.rain_fix))
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err))
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+
+    if !portable::custom(paths) {
+        for key in ["LARP_ASYNC_COMPUTE","LARP_SUBMIT_AHEAD","LARP_DEFER_LISTS","LARP_THIN_SUBMIT_AHEAD","LARP_HEAP_SCATTER","LARP_SMART_BARRIERS","LARP_PINGPONG_SCRATCH","LARP_TITLE_PRIORITY_MAX","LARP_DISABLE_ECOQOS","LARP_SKIP_SHADOW_MESH","LARP_AMBIENT","LARP_DRIVER_CACHE_TRIM"]{
+            cmd.env_remove(key);
+        }
+    }
+    portable::configure(&mut cmd,paths,&plan)?;
+    let child=cmd.spawn().map_err(|e| format!("Ошибка запуска vodka.exe: {e}"))?;
+    fs::write(paths.local_root.join("session.json"),child.id().to_string()).map_err(|e|e.to_string())?;
+    Ok(json!({ "launched": true, "close_on_launch": eng.close_on_launch }))
+}
+
+fn run_check(paths: &Paths) -> Result<Value, String> {
+    let dir=portable::game(paths);
+    discovery::validate(&dir)?;
+    let plan = portable::plan(paths)?;
+    let vodka_exe = paths.vodka_dir.join("vodka.exe");
+    let out = Command::new(&vodka_exe)
+        .arg("config")
+        .current_dir(&paths.vodka_dir)
+        .env("LARP_GAME_DIR", &dir)
+        .env("LARP_CACHE_DIR", portable::cache(paths,&plan))
+        .env("LARP_DATA_DIR", paths.local_root.join("data"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(json!({ "ok": out.status.success(), "output": text.trim() }))
+}
+
+fn open_target(paths: &Paths, target: &str) -> Result<(), String> {
+    let arg = match target {
+        "logs" => paths.local_root.join("logs").to_string_lossy().into_owned(),
+        "saves" => paths.local_root.join("data").join("7952987A").join("saves").to_string_lossy().into_owned(),
+        "data" => paths.local_root.join("data").join("7952987A").to_string_lossy().into_owned(),
+        "game" => portable::game(paths).to_string_lossy().into_owned(),
+        _ => return Err("Неизвестная цель".into()),
+    };
+    Command::new("explorer.exe")
+        .arg(&arg)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[derive(Debug)]
+enum UserEvent {
+    Ipc(String),
+}
+
+fn handle_api(
+    cmd: &str,
+    payload: &Value,
+    paths: &Paths,
+    window: &tao::window::Window,
+    control_flow: &mut ControlFlow,
+) -> Result<Value, String> {
+    match cmd {
+        "pick_game" => {
+            use windows_sys::Win32::UI::Controls::Dialogs::*;
+            use std::os::windows::ffi::OsStringExt;
+            let mut buf=vec![0u16;32768];
+            let filter:Vec<u16>="GTA VI\0game_scarlett_master.exe\0\0".encode_utf16().collect();
+            let mut dlg=OPENFILENAMEW::default();
+            dlg.lStructSize=std::mem::size_of::<OPENFILENAMEW>() as u32;
+            dlg.hwndOwner=window.hwnd() as _;
+            dlg.lpstrFilter=filter.as_ptr();dlg.lpstrFile=buf.as_mut_ptr();dlg.nMaxFile=buf.len() as u32;
+            dlg.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_EXPLORER;
+            if unsafe{GetOpenFileNameW(&mut dlg)}==0{return Ok(Value::Null)}
+            let end=buf.iter().position(|c|*c==0).unwrap_or(buf.len());
+            let file=PathBuf::from(std::ffi::OsString::from_wide(&buf[..end]));
+            if !file.file_name().is_some_and(|n|n.eq_ignore_ascii_case(discovery::EXE)){return Err("Выберите game_scarlett_master.exe".into())}
+            Ok(json!(file.parent()))
+        },
+        "search_game" => {discovery::start();Ok(discovery::status())},
+        "platform" => portable::platform(paths),
+        "profile" => portable::save(paths,payload),
+        "window_max" => {window.set_maximized(!window.is_maximized());Ok(json!(true))}
+        "window_minimize" => {
+            window.set_minimized(true);
+            Ok(json!({ "ok": true }))
+        }
+        "window_close" => {
+            *control_flow = ControlFlow::Exit;
+            Ok(json!({ "ok": true }))
+        }
+        "window_drag" => {
+            let _ = window.drag_window();
+            Ok(json!({ "ok": true }))
+        }
+        "get_bootstrap" => {
+            let f10 = ini::parse_settings_ini(&paths.settings_ini);
+            let bindings = ini::parse_bindings_ini(&paths.bindings_ini);
+            let engine = load_engine(paths);
+
+            let status = read_snapshot(paths);
+            Ok(json!({
+                "f10": f10,
+                "bindings": bindings,
+                "engine": engine,
+
+                "status": status,
+                "paths": {
+                    "settings_ini": paths.settings_ini,
+                    "bindings_ini": paths.bindings_ini,
+                    "latest_log": paths.latest_log,
+                    "vodka_exists": paths.vodka_dir.join("vodka.exe").exists(),
+                }
+            }))
+        }
+        "get_status" => Ok(read_snapshot(paths)),
+        "get_logs" => Ok(json!({
+            "lines": read_log_tail(&paths.latest_log, 140),
+            "status": read_snapshot(paths),
+        })),
+        "save_f10" => {
+            let updates = payload
+                .get("updates")
+                .and_then(|v| v.as_object())
+                .ok_or("Некорректный формат updates")?;
+            let mut map = HashMap::new();
+            for (k, v) in updates {
+                if let Some(s) = v.as_str() {
+                    map.insert(k.clone(), s.to_owned());
+                }
+            }
+            let count=map.len();ini::save_settings(&paths.settings_ini,map)?;
+            Ok(json!({ "saved": count }))
+        }
+        "save_binding" => {
+            let key = payload.get("key").and_then(|v| v.as_str()).ok_or("Нет key")?;
+            let value = payload.get("value").and_then(|v| v.as_str()).ok_or("Нет value")?;
+            let mut map = HashMap::new();
+            map.insert(key.to_owned(), value.to_owned());
+            ini::update_ini_keys(&paths.bindings_ini, &map)?;
+            Ok(json!({ "ok": true }))
+        }
+        "save_engine" => {
+            let cfg: EngineConfig =
+                serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+            let _ = fs::create_dir_all(&paths.local_root);
+            let json_str = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+            fs::write(&paths.engine_cfg, json_str).map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true }))
+        }
+        "launch_game" => launch_game(paths),
+        "stop_game" => {
+            portable::close(paths)
+        }
+        "run_check" => run_check(paths),
+        "open_path" => {
+            let target = payload.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            open_target(paths, target)?;
+            Ok(json!({ "ok": true }))
+        }
+        _ => Err(format!("Неизвестная команда: {cmd}")),
+    }
+}
+
+fn apply_win11_obsidian_frame(window: &tao::window::Window) {
+    let hwnd = window.hwnd() as windows_sys::Win32::Foundation::HWND;
+    let dark: i32 = 1;
+    let round_corners: i32 = 2; // DWMWCP_ROUND
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&dark as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&round_corners as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+fn main() {
+    if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--inspect")) {
+        let p=Paths::detect();
+        match portable::platform(&p) {
+            Ok(v)=>println!("{v}"),
+            Err(e)=>{eprintln!("{e}");std::process::exit(1)}
+        }
+        return
+    }
+    let paths = Paths::detect();
+    portable::init(&paths);
+    if !portable::game(&paths).join(discovery::EXE).is_file(){discovery::start();}
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let window = WindowBuilder::new()
+        .with_title("GTA 6 · SandyPascal")
+        .with_inner_size({let screen=event_loop.primary_monitor();let k=screen.map_or(0.70,|m|{let d=m.size().to_logical::<f64>(m.scale_factor());(d.width*0.90/1563.0).min(d.height*0.83/1006.0).clamp(0.42,0.70)});LogicalSize::new(1563.0*k,1006.0*k)})
+        .with_min_inner_size(LogicalSize::new(650.0, 418.0))
+        .with_decorations(false)
+        .with_resizable(true)
+        .build(&event_loop)
+        .expect("window");
+
+    apply_win11_obsidian_frame(&window);
+
+    let webview = WebViewBuilder::new()
+        .with_background_color((7, 7, 9, 255))
+        .with_custom_protocol("sandypascal".into(), move |_id, request| {
+            let path = request.uri().path();
+            let (mime, body): (&str, &[u8]) = match path {
+                "/" | "/index.html" => ("text/html; charset=utf-8", HTML_INDEX),
+                "/styles.css" => ("text/css; charset=utf-8", CSS_STYLES),
+                "/app.js" => ("application/javascript; charset=utf-8", JS_APP),
+                "/logo.jpg" => ("image/jpeg", IMG_LOGO),
+                "/backdrop.jpg" => ("image/png", IMG_BACKDROP),
+                _ => ("text/plain; charset=utf-8", b"Not Found"),
+            };
+            Response::builder()
+                .header(CONTENT_TYPE, mime)
+                .body(body.to_vec().into())
+                .unwrap()
+        })
+        .with_ipc_handler(move |msg| {
+            let _ = proxy.send_event(UserEvent::Ipc(msg.into_body()));
+        })
+        .with_url("sandypascal://localhost/index.html")
+        .build(&window)
+        .expect("webview");
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(UserEvent::Ipc(raw)) => {
+                if let Ok(req) = serde_json::from_str::<Value>(&raw) {
+                    let id = req.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let cmd = req.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+                    let payload = req.get("payload").cloned().unwrap_or(Value::Null);
+                    let response = match handle_api(cmd, &payload, &paths, &window, control_flow) {
+                        Ok(data) => json!({ "id": id, "ok": true, "data": data }),
+                        Err(err) => json!({ "id": id, "ok": false, "error": err }),
+                    };
+                    if let Ok(encoded) = serde_json::to_string(&response) {
+                        let script = format!("window.__spResolve && window.__spResolve({encoded});");
+                        let _ = webview.evaluate_script(&script);
+                    }
+                }
+            }
+            _ => {}
+        }
+    });
+}
