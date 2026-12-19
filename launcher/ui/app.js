@@ -737,6 +737,7 @@
   }
 
 
+  const el=id=>document.getElementById(id),form=el('machine'),fields=form.elements;
   let updateInfo = null;
   async function checkForUpdates(silent) {
     const title = el('update-title'), desc = el('update-desc'), act = el('update-action');
@@ -797,8 +798,6 @@
       }
     };
   }
-
-  const el=id=>document.getElementById(id),form=el('machine'),fields=form.elements;
   const language=document.documentElement.dataset.language||'auto';
   for(const chooser of document.querySelectorAll('.language')){
     chooser.value=language;
