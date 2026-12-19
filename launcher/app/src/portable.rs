@@ -90,6 +90,30 @@ fn resolve(mode: &str, can: bool, kind: &str) -> Res<&'static str> {
     }
 }
 pub struct Plan(Value);
+fn scale_env(scale: &str) -> &'static str {
+    match scale {
+        "native" => "1.0",
+        "ultra quality" => "0.77",
+        "quality" => "0.667",
+        "balanced" => "0.58",
+        "performance" => "0.5",
+        "ultra performance" => "0.333",
+        _ => "0.667",
+    }
+}
+fn tune_threads(cores: u64, threads: u64, emulated_cpu: bool) -> (u64, u64) {
+    if threads <= 4 {
+        (3, 2)
+    } else if cores <= 5 || threads <= 8 {
+        (4, 4)
+    } else if cores <= 7 || threads <= 12 {
+        (6, 6)
+    } else if cores <= 9 || threads <= 16 {
+        (6, if emulated_cpu { 8 } else { 6 })
+    } else {
+        (8, 8)
+    }
+}
 fn derive(h: &Value, c: &Value) -> Res<Value> {
     if h["avx"] != true {
         return Err("Для AOT нужны AVX, SSE4.2 и поддержка ОС".into());
@@ -112,12 +136,15 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     let mesh = resolve(text(&c["mesh"]), g["mesh"] == true, "Mesh")?;
     let cores = number(&h["cores"]).max(1);
     let threads = number(&h["threads"]).max(1);
+    let arch = architecture(text(&g["name"]));
+    let vram = number(&g["vram"]);
+    let ram = number(&h["ram"]);
     let limited = cores <= 4 || number(&h["mhz"]) < 2200 || cpu == "emulated";
     let bw = number(&g["bandwidth"]);
     let low = (bw > 0 && bw < 100000)
-        || number(&h["ram"]) < 12000
+        || ram < 12000
         || g["uma"] == true
-        || number(&g["vram"]) < 6000;
+        || vram <= 6144;
     let mode = text(&c["mode"]);
     let scale = match mode {
         "performance" => "balanced",
@@ -125,10 +152,12 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         "balance" => "quality",
         "custom" => "F10",
         "auto" if low => "balanced",
-        "auto" if mesh == "emulated" || number(&g["vram"]) < 10000 => "quality",
+        "auto" if mesh == "emulated" || vram < 10000 => "quality",
         "auto" => "native",
         _ => return Err("Неизвестный режим".into()),
     };
+    let (subrender, thin) = tune_threads(cores, threads, cpu == "emulated");
+    let async_compute = arch != "RDNA";
     let w = number(&h["width"]);
     let y = number(&h["height"]);
     let res = [
@@ -151,9 +180,28 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     .min_by_key(|p| p.0)
     .map(|p| p.1)
     .unwrap_or("1280x720");
-    Ok(
-        json!({"gpu":g,"cpu":cpu,"mesh":mesh,"workers":threads.saturating_sub(if limited{3}else{2}).clamp(1,24).min(cores),"world":if limited{1}else{(cores/4).clamp(1,4)},"disk":if h["storage"][0]["type"]=="HDD"&&number(&h["ram"])>=24000{2}else{1},"resolution":res,"scale":scale,"limit":if low{"Память"}else if limited{"CPU / AOT"}else if mesh=="emulated"{"Mesh"}else{"—"}}),
-    )
+    let workers = threads.saturating_sub(if limited { 3 } else { 2 }).clamp(1, 24).min(cores);
+    let world = if limited { 1 } else { (cores / 4).clamp(1, 4) };
+    let scale_num = if scale == "F10" { "F10" } else { scale_env(scale) };
+    Ok(json!({
+        "gpu": g,
+        "cpu": cpu,
+        "mesh": mesh,
+        "arch": arch,
+        "workers": workers,
+        "world": world,
+        "subrender": subrender,
+        "thin": thin,
+        "async_compute": async_compute,
+        "heap_scatter": 0,
+        "heap_gap": 8192,
+        "entry_busy_direct": 1,
+        "disk": if h["storage"][0]["type"] == "HDD" && ram >= 24000 { 2 } else { 1 },
+        "resolution": res,
+        "scale": scale,
+        "scale_num": scale_num,
+        "limit": if low { "Память" } else if limited { "CPU / AOT" } else if mesh == "emulated" { "Mesh" } else { "—" }
+    }))
 }
 pub fn platform(p: &Paths) -> Res<Value> {
     let out = Command::new(p.game_root.join("sp-probe.exe"))
@@ -236,17 +284,32 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
     cmd.env("SP_CPU", text(&a["cpu"]))
         .env("SP_MESH", text(&a["mesh"]))
         .env("SP_LUID", text(&a["gpu"]["luid"]))
-        .env("SP_TELEMETRY", p.local_root.join("status.json"));
-    if a["scale"]=="F10"{
-        if let Some(r)=ini::parse_settings_ini(&p.settings_ini).into_iter().find(|r|r.key=="resolution" && r.value!="default"){cmd.env("LARP_RESOLUTION",r.value);}
-    }else{
+        .env("SP_TELEMETRY", p.local_root.join("status.json"))
+        // Always keep RT skip guards off so unbuilt-RT passes never blank the 3D scene
+        .env("LARP_SKIP_UNBUILT_RT", "0")
+        .env("LARP_SKIP_RT_SHADOW_PREP", "0")
+        .env("LARP_SKIP_DEAD_RT", "0");
+    if a["scale"] == "F10" {
+        if let Some(r) = ini::parse_settings_ini(&p.settings_ini)
+            .into_iter()
+            .find(|r| r.key == "resolution" && r.value != "default")
+        {
+            cmd.env("LARP_RESOLUTION", r.value);
+        }
+    } else {
         cmd.env("LARP_PIPELINE_WORKERS", a["workers"].to_string())
             .env("LARP_IN_WORLD_PIPELINE_WORKERS", a["world"].to_string())
+            .env("LARP_SUBRENDER_WORKERS", a["subrender"].to_string())
+            .env("LARP_THIN_THREADS", a["thin"].to_string())
+            .env("LARP_ASYNC_COMPUTE", if a["async_compute"] == false { "0" } else { "1" })
+            .env("LARP_HEAP_SCATTER", "0")
+            .env("LARP_HEAP_GAP", "8192")
+            .env("LARP_ENTRY_BUSY_DIRECT", "1")
             .env("LARP_DSTORAGE_CACHE_GB", a["disk"].to_string())
             .env("LARP_RESOLUTION", text(&a["resolution"]));
         if p.vodka_dir.join("fsr").is_dir() {
             cmd.env("LARP_UPSCALER", "fsr")
-                .env("LARP_UPSCALER_SCALE", text(&a["scale"]));
+                .env("LARP_UPSCALER_SCALE", scale_env(text(&a["scale"])));
         }
     }
     Ok(())

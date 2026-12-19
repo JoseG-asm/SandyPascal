@@ -7,7 +7,7 @@ $env:CARGO_TARGET_DIR=$null
 $flavour=if($DebugBuild){'debug'}else{'release'}
 $options=@('--locked','-j','1')
 if(!$DebugBuild){$options+='--release'}
-$assets='D3D12','SDL3.dll','fsr','sdl3-license.txt'
+$assets='D3D12','SDL3.dll','shader-replace','fsr','bindings.ini','cs-names.tsv','sdl3-license.txt'
 foreach($asset in $assets){if(!(Test-Path -LiteralPath (Join-Path $source $asset))){throw "Missing $asset"}}
 if(!$env:DXC){
  $env:DXC=Get-ChildItem -Path 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe' | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
@@ -24,20 +24,21 @@ foreach($dir in 'launcher','runtime'){
  if($dir -eq 'launcher'){
  cargo test --locked -j 1
  if($LASTEXITCODE){throw 'Launcher tests failed'}
- cargo build @options -p sandypascal-launcher
+ cargo build @options
  }else{
  cargo build @options -p larp --bin vodka
  }
  if($LASTEXITCODE){throw "Build failed in $dir"}
  }finally{Pop-Location}
 }
-New-Item -ItemType Directory -Force package/runtime/shader-replace | Out-Null
+New-Item -ItemType Directory -Force package/runtime,package/assets | Out-Null
 foreach($item in $assets){Copy-Item -LiteralPath (Join-Path $source $item) -Destination package/runtime -Recurse -Force}
 Copy-Item "launcher/target/$flavour/SandyPascal-Launcher.exe" package/SandyPascal.exe
+Copy-Item "launcher/target/$flavour/sandypascal-rpc.exe" package/sp-presence.exe
+Copy-Item launcher/assets/discord-logo-512.png package/assets/
 Copy-Item "runtime/target/$flavour/vodka.exe" package/runtime/
 Copy-Item runtime/LICENSE,README.md package/
-Copy-Item launcher/stock-controls.txt package/runtime/bindings.ini
-Get-ChildItem runtime/target/shader-replace -File | Where-Object { $_.Extension -in '.dxil','.views','.interface' } | Copy-Item -Destination package/runtime/shader-replace/
+# Preserve verified Pascal shader-replace from $Dependencies (do not overwrite with runtime/target/shader-replace)
 if((& ./package/runtime/vodka.exe sp-protocol) -ne 'sp-runtime-1'){throw 'Invalid runtime'}
 $staging=New-Item -ItemType Directory -Path (Join-Path $PWD ("package/defaults-"+[Guid]::NewGuid()))
 Push-Location $staging.FullName

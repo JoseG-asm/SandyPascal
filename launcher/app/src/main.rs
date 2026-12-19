@@ -5,6 +5,7 @@ mod ini;
 mod portable;
 mod discovery;
 mod language;
+mod updater;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -72,7 +73,7 @@ impl Default for EngineConfig {
             submit_ahead: true,
             defer_lists: true,
             thin_submit_ahead: true,
-            heap_scatter: true,
+            heap_scatter: false,
             smart_barriers: true,
             pingpong_scratch: true,
             audio_lock: true,
@@ -272,6 +273,11 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
             cmd.env_remove(key);
         }
     }
+    cmd.env("LARP_SKIP_UNBUILT_RT", "0")
+        .env("LARP_SKIP_RT_SHADOW_PREP", "0")
+        .env("LARP_SKIP_DEAD_RT", "0")
+        .env("LARP_HEAP_GAP", "8192")
+        .env("LARP_ENTRY_BUSY_DIRECT", "1");
     portable::configure(&mut cmd,paths,&plan)?;
     let child=cmd.spawn().map_err(|e| format!("Ошибка запуска vodka.exe: {e}"))?;
     fs::write(paths.local_root.join("session.json"),child.id().to_string()).map_err(|e|e.to_string())?;
@@ -369,6 +375,7 @@ fn handle_api(
 
             let status = read_snapshot(paths);
             Ok(json!({
+                "version": updater::CURRENT_VERSION,
                 "f10": f10,
                 "bindings": bindings,
                 "engine": engine,
@@ -381,6 +388,18 @@ fn handle_api(
                     "vodka_exists": paths.vodka_dir.join("vodka.exe").exists(),
                 }
             }))
+        }
+        "check_update" => updater::check_latest(),
+        "install_update" => {
+            let res = updater::install_latest(paths)?;
+            if res["restart"] == true {
+                *control_flow = ControlFlow::Exit;
+            }
+            Ok(res)
+        }
+        "open_release" => {
+            let url = payload.get("url").and_then(|v| v.as_str());
+            updater::open_release(url)
         }
         "get_status" => Ok(read_snapshot(paths)),
         "get_logs" => Ok(json!({

@@ -717,6 +717,12 @@
       state.f10 = data.f10 || [];
       state.bindings = data.bindings || [];
       state.engine = data.engine || {};
+      if (data.version) {
+        const vb = el('ver-badge');
+        if (vb) vb.textContent = 'SP v' + data.version;
+        const ud = el('update-desc');
+        if (ud) ud.textContent = 'v' + data.version + ' · Проверить на GitHub';
+      }
       document.getElementById('quick-close-launch').checked = Boolean(state.engine.close_on_launch);
       renderF10();
       renderControls();
@@ -724,11 +730,73 @@
       renderEngine();
       applyStatus(data.status || {});
       setInterval(refreshStatus, 1500);
+      setTimeout(() => checkForUpdates(true), 1200);
     } catch (err) {
       showToast('Ошибка загрузки: ' + err.message);
     }
   }
 
+
+  let updateInfo = null;
+  async function checkForUpdates(silent) {
+    const title = el('update-title'), desc = el('update-desc'), act = el('update-action');
+    if (!title || !desc || !act) return;
+    if (!silent) { desc.textContent = 'Проверяем GitHub Releases…'; act.textContent = '…'; }
+    try {
+      const info = await invoke('check_update');
+      updateInfo = info;
+      if (info.has_update) {
+        title.textContent = 'Доступно обновление ' + info.latest;
+        desc.textContent = 'Текущая v' + info.current + ' · Нажмите для установки';
+        act.textContent = '↓';
+        if (!silent) showToast('Найдено обновление ' + info.latest);
+      } else {
+        title.textContent = 'Обновления';
+        desc.textContent = 'v' + info.current + ' · Актуальная версия';
+        act.textContent = '✓';
+        if (!silent) showToast('Установлена последняя версия');
+      }
+    } catch (e) {
+      if (!silent) {
+        desc.textContent = 'Ошибка проверки · Открыть вручную';
+        act.textContent = '↻';
+        showToast(e.message || 'Не удалось проверить обновления');
+      }
+    }
+  }
+  const updBtn = el('btn-update');
+  if (updBtn) {
+    updBtn.onclick = async () => {
+      if (updateInfo && updateInfo.has_update) {
+        if (updateInfo.asset) {
+          el('update-desc').textContent = 'Скачивание и установка ' + updateInfo.latest + '…';
+          try {
+            const r = await invoke('install_update');
+            showToast(r.message || 'Обновление запущено');
+          } catch (e) {
+            showToast(e.message);
+            el('update-desc').textContent = 'Ошибка · Попробуйте открыть релиз';
+          }
+        } else {
+          await invoke('open_release', { url: updateInfo.url });
+        }
+      } else {
+        await checkForUpdates(false);
+      }
+    };
+  }
+  const copyBtn = el('btn-copy-logs');
+  if (copyBtn) {
+    copyBtn.onclick = async () => {
+      const txt = el('log-box')?.innerText || '';
+      try {
+        await navigator.clipboard.writeText(txt);
+        showToast('Лог скопирован в буфер обмена');
+      } catch {
+        showToast('Не удалось скопировать лог');
+      }
+    };
+  }
 
   const el=id=>document.getElementById(id),form=el('machine'),fields=form.elements;
   const language=document.documentElement.dataset.language||'auto';
@@ -789,7 +857,12 @@
     const engine=document.querySelector('#panel-engine .panel-sub');
     if(engine && c.mode!=='custom')engine.textContent='Для ручной настройки рендера выберите пользовательский профиль внизу слева. Звук и ввод доступны во всех профилях.';
     el('hardware').textContent=h.cpu+' · '+h.cores+' ядер / '+h.threads+' потоков · RAM '+h.ram+' МиБ · Windows '+h.os+'\n'+(g?g.name+' · '+g.arch+' · '+g.vram+' МиБ'+(g.bandwidth?' · '+Math.round(g.bandwidth/1000)+' ГБ/с':'')+(g.driver?' · '+g.driver:''):'—')+'\nИгра '+(h.storage[0]?.type||'—')+' · Кэш '+(h.storage[1]?.type||'—')+' · Экран '+h.width+'×'+h.height;
-    el('resolved').textContent=error||('Профиль · CPU '+a.cpu+' · Mesh '+a.mesh+' · '+(a.scale==='F10'?'F10':a.resolution+' · '+a.scale+' · '+a.workers+' потоков')+'\nВозможное ограничение · '+a.limit);
+    const tune = a ? (' · Subrender ' + (a.subrender || '—') + ' / Thin ' + (a.thin || '—') + ' · Async ' + (a.async_compute === false ? 'off' : 'on') + ' · HS=0') : '';
+    el('resolved').textContent=error||('Профиль · CPU '+a.cpu+' · Mesh '+a.mesh+' · '+(a.scale==='F10'?'F10':a.resolution+' · '+a.scale+' ('+(a.scale_num||a.scale)+') · '+a.workers+' PSO')+tune+'\nВозможное ограничение · '+a.limit);
+    const sceneLine = el('scene-line');
+    if (sceneLine && !error && a) {
+      sceneLine.textContent = 'Автонастройка: ' + h.cores + 'C/' + h.threads + 'T · Subrender ' + a.subrender + ' / Thin ' + a.thin + ' · Async ' + (a.async_compute === false ? 'off' : 'on') + (a.scale !== 'F10' ? ' · FSR ' + a.scale + ' (' + a.scale_num + ')' : '') + ' · HS=0';
+    }
     document.querySelector('.hw-line:last-child .hw-v').textContent=fields.mode.selectedOptions[0]?.text||'Профиль';
     el('hero-subtitle').textContent='Xbox Series S Recomp · '+(a&&a.scale!=='F10'?a.resolution.replace('x','×'):'F10')+' · Нативный ПК-ввод';
   }
