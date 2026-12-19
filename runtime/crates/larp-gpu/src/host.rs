@@ -1713,6 +1713,51 @@ pub(crate) fn note_hitch_us(slot: usize, us: u64) {
     }
 }
 
+// Per-present thread, allocation-free. CPU work includes all process threads,
+// so it can exceed elapsed wall time. The first partial CPU window is ignored.
+fn lab_frame(dt: u32, draws: u64, us: [u64; 10]) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("SANDY_LAB").as_deref() == Ok("1")) { return; }
+    #[derive(Default)]
+    struct Window {
+        n: usize,
+        times: [u32; 32],
+        sums: [u64; 10],
+        draws: u64,
+        cpu: Option<u64>,
+    }
+    fn process_us() -> Option<u64> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn GetProcessTimes(p: *mut std::ffi::c_void, a: *mut u64, b: *mut u64, k: *mut u64, u: *mut u64) -> i32;
+        }
+        let (mut a, mut b, mut k, mut u) = (0, 0, 0, 0);
+        // SAFETY: pseudo-handle for this process, four disjoint 8-byte FILETIME outputs.
+        (unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u) } != 0)
+            .then_some((k + u) / 10)
+    }
+    thread_local! { static WINDOW: std::cell::RefCell<Window> = std::cell::RefCell::default(); }
+    WINDOW.with(|cell| {
+        let mut w = cell.borrow_mut();
+        let i = w.n;
+        w.times[i] = dt;
+        w.draws += draws;
+        w.n += 1;
+        for (sum, val) in w.sums.iter_mut().zip(us) { *sum += val; }
+        if w.n < 32 { return; }
+        let now = process_us();
+        let cpu = now.zip(w.cpu).map_or(-1.0, |(end,start)| end.saturating_sub(start) as f64 / 32000.);
+        w.times.sort_unstable();
+        let elapsed: u64 = w.times.iter().copied().map(u64::from).sum();
+        let ms = |idx: usize| w.sums[idx] as f64 / 32000.;
+        tracing::info!("sandy-lab frames=32 wall_us={} p50_us={} p95_us={} max_us={} draws={} cpu_ms={:.2} prep_ms={:.2} thin_ms={:.2} gpu_wait_ms={:.2} pso_ms={:.2}",
+            elapsed, w.times[15], w.times[30], w.times[31], w.draws / 32, cpu,
+            ms(HITCH_PREP), ms(HITCH_THIN_WAIT), ms(HITCH_GPU_WAIT), ms(HITCH_PSO_WAIT));
+        *w = Window { cpu: now, ..Window::default() };
+    });
+}
+
 fn hitch_threshold_us() -> u64 {
     static THRESH: OnceLock<u64> = OnceLock::new();
     *THRESH.get_or_init(|| {
@@ -3323,9 +3368,32 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
     uint src_off = e.x;
     uint dst_off = e.y;
     uint len_dw  = e.z;
-    for (uint i = gtid; i < len_dw; i += 64) {
-        uint off = i << 2;
-        dst.Store(dst_off + off, src.Load(src_off + off));
+    if (((src_off | dst_off) & 15u) == 0u) {
+        uint n4 = len_dw >> 2;
+        for (uint i = gtid; i < n4; i += 64) {
+            uint off = i << 4;
+            dst.Store4(dst_off + off, src.Load4(src_off + off));
+        }
+        uint tail = n4 << 2;
+        if (gtid + tail < len_dw) {
+            uint off = (gtid + tail) << 2;
+            dst.Store(dst_off + off, src.Load(src_off + off));
+        }
+    } else if (((src_off | dst_off) & 7u) == 0u) {
+        uint n2 = len_dw >> 1;
+        for (uint i = gtid; i < n2; i += 64) {
+            uint off = i << 3;
+            dst.Store2(dst_off + off, src.Load2(src_off + off));
+        }
+        if ((len_dw & 1u) != 0u && gtid == 0u) {
+            uint off = (len_dw - 1u) << 2;
+            dst.Store(dst_off + off, src.Load(src_off + off));
+        }
+    } else {
+        for (uint i = gtid; i < len_dw; i += 64) {
+            uint off = i << 2;
+            dst.Store(dst_off + off, src.Load(src_off + off));
+        }
     }
 }
 "#;
@@ -3396,13 +3464,7 @@ struct HeapScatter {
 
 static HEAP_SCATTER: OnceLock<Option<HeapScatter>> = OnceLock::new();
 
-fn heap_scatter_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_SCATTER")
-            .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    })
-}
+use crate::heapfeed::heap_scatter_enabled as heap_scatter_on;
 
 impl HeapScatter {
     fn init(host: &Host) -> Option<Self> {
@@ -3445,6 +3507,7 @@ impl HeapScatter {
                 Some(s)
             }
             Err(e) => {
+                crate::heapfeed::note_heap_scatter_failed();
                 tracing::warn!(error = %e, "heap scatter: unavailable, falling back to copy queue");
                 None
             }
@@ -7613,8 +7676,6 @@ impl Host {
         if copies.iter().any(|copy| {
             !matches!(copy.class, CopyClass::Heap)
                 || copy.to != dst
-                || copy.len == 0
-                || (copy.at | copy.offset | copy.len) & 3 != 0
                 || copy.at.saturating_add(copy.len) > u64::from(u32::MAX)
                 || copy.offset.saturating_add(copy.len) > u64::from(u32::MAX)
         }) {
@@ -7624,22 +7685,39 @@ impl Host {
             return false;
         };
         let _zone = larp_tracy::zone!("heap scatter upload");
-        const CHUNK_BYTES: u64 = 16 * 1024;
+        const CHUNK_BYTES: u64 = 64 * 1024;
         let upload = |index: usize| copies[index].upload();
         let plan = copy_stream::prepare(copies.len(), upload);
+        if plan.is_empty() {
+            return true;
+        }
         thread_local! {
             static SCATTER_SOURCES: std::cell::RefCell<FastMap<usize, usize>> =
                 std::cell::RefCell::new(FastMap::default());
             static SCATTER_ENTRIES: std::cell::RefCell<Vec<Vec<ScatterEntry>>> =
                 const { std::cell::RefCell::new(Vec::new()) };
+            static SCATTER_UNALIGNED: std::cell::RefCell<Vec<(usize, u64, u64, u64)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
         }
         let mut sources = SCATTER_SOURCES.take();
         let mut entry_vecs = SCATTER_ENTRIES.take();
+        let mut unaligned = SCATTER_UNALIGNED.take();
         sources.clear();
+        unaligned.clear();
         let mut group_srcs: Vec<&ID3D12Resource> = Vec::with_capacity(entry_vecs.len().max(4));
         let mut sent_copies = 0;
         let mut sent_bytes = 0;
         plan.emit(upload, |index, at, offset, len| {
+            if len == 0 {
+                return;
+            }
+            if (at | offset | len) & 3 != 0 {
+                // Keep whole unaligned spans intact so no dword shader store touches a neighbor.
+                unaligned.push((index, at, offset, len));
+                sent_copies += 1;
+                sent_bytes += len;
+                return;
+            }
             let source = copies[index].from;
             let group = *sources.entry(source.as_raw() as usize).or_insert_with(|| {
                 let g = group_srcs.len();
@@ -7668,23 +7746,34 @@ impl Host {
         });
         let used_groups = group_srcs.len();
         let entries_len: usize = entry_vecs[..used_groups].iter().map(Vec::len).sum();
-        if entries_len == 0 || entries_len > MAX_SCATTER_ENTRIES {
+        if (entries_len == 0 && unaligned.is_empty()) || entries_len > MAX_SCATTER_ENTRIES {
             sources.reuse();
             SCATTER_SOURCES.set(sources);
             SCATTER_ENTRIES.set(entry_vecs);
+            unaligned.clear();
+            SCATTER_UNALIGNED.set(unaligned);
             return false;
         }
-        let need_bytes = (entries_len * std::mem::size_of::<ScatterEntry>()) as u64;
-        let Some((entries_va, data)) = scatter.acquire(self, number, need_bytes) else {
-            sources.reuse();
-            SCATTER_SOURCES.set(sources);
-            SCATTER_ENTRIES.set(entry_vecs);
-            return false;
+        let entry_buffer = if entries_len == 0 {
+            None
+        } else {
+            let need_bytes = (entries_len * std::mem::size_of::<ScatterEntry>()) as u64;
+            let Some(buf) = scatter.acquire(self, number, need_bytes) else {
+                sources.reuse();
+                SCATTER_SOURCES.set(sources);
+                SCATTER_ENTRIES.set(entry_vecs);
+                unaligned.clear();
+                SCATTER_UNALIGNED.set(unaligned);
+                return false;
+            };
+            Some(buf)
         };
         let Some((lease, list)) = self.small_list() else {
             sources.reuse();
             SCATTER_SOURCES.set(sources);
             SCATTER_ENTRIES.set(entry_vecs);
+            unaligned.clear();
+            SCATTER_UNALIGNED.set(unaligned);
             return false;
         };
         let ahead = prelude.is_none();
@@ -7697,32 +7786,41 @@ impl Host {
         // until this submission finishes. The plan provides disjoint writes.
         let recorded = unsafe {
             crate::submitzones::host(|| -> windows::core::Result<()> {
-                list.ResourceBarrier(&[transition(
-                    dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                )]);
-                list.SetComputeRootSignature(&scatter.root);
-                list.SetPipelineState(&scatter.pso);
-                list.SetComputeRootShaderResourceView(1, entries_va);
-                list.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress());
-                let mut entry = 0;
-                for (source, entries) in group_srcs.iter().zip(&entry_vecs[..used_groups]) {
-                    let end = entry + entries.len();
-                    let (base, count) = checked_scatter_range(entry, end).expect("validated scatter entry count");
-                    std::ptr::copy_nonoverlapping(entries.as_ptr(), data.cast::<ScatterEntry>().add(entry), entries.len());
-                    list.SetComputeRootShaderResourceView(2, source.GetGPUVirtualAddress());
-                    let mut dispatched = 0;
-                    while dispatched < count {
-                        let chunk = (count - dispatched).min(65_535);
-                        let constants = [base + dispatched, base + count];
-                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(chunk, 1, 1);
-                        dispatched += chunk;
+                let mut state = D3D12_RESOURCE_STATE_COMMON;
+                if let Some((entries_va, data)) = entry_buffer {
+                    list.ResourceBarrier(&[transition(
+                        dst, state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                    state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    list.SetComputeRootSignature(&scatter.root);
+                    list.SetPipelineState(&scatter.pso);
+                    list.SetComputeRootShaderResourceView(1, entries_va);
+                    list.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress());
+                    let mut entry = 0;
+                    for (source, entries) in group_srcs.iter().zip(&entry_vecs[..used_groups]) {
+                        let end = entry + entries.len();
+                        let (base, count) = checked_scatter_range(entry, end).expect("validated scatter entry count");
+                        std::ptr::copy_nonoverlapping(entries.as_ptr(), data.cast::<ScatterEntry>().add(entry), entries.len());
+                        list.SetComputeRootShaderResourceView(2, source.GetGPUVirtualAddress());
+                        let mut dispatched = 0;
+                        while dispatched < count {
+                            let chunk = (count - dispatched).min(65_535);
+                            let constants = [base + dispatched, base + count];
+                            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                            list.Dispatch(chunk, 1, 1);
+                            dispatched += chunk;
+                        }
+                        entry = end;
                     }
-                    entry = end;
                 }
-                list.ResourceBarrier(&[transition(
-                    dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-                )]);
+                if !unaligned.is_empty() {
+                    list.ResourceBarrier(&[transition(dst, state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    state = D3D12_RESOURCE_STATE_COPY_DEST;
+                    for &(index, at, offset, len) in &unaligned {
+                        list.CopyBufferRegion(dst, at, copies[index].from, offset, len);
+                    }
+                }
+                list.ResourceBarrier(&[transition(dst, state, D3D12_RESOURCE_STATE_COMMON)]);
                 if !ahead {
                     // Later lists in this batch may read through a typed
                     // alias placed over the fed heap at another alignment.
@@ -7749,6 +7847,8 @@ impl Host {
             v.reuse();
         }
         SCATTER_ENTRIES.set(entry_vecs);
+        unaligned.clear();
+        SCATTER_UNALIGNED.set(unaligned);
         if let Err(e) = recorded {
             fail(format_args!("heap scatter could not be sent on the graphics queue ({e})"));
         }
@@ -7760,6 +7860,26 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         COPY_COUNTS[2 * CopyClass::Heap as usize].fetch_add(sent_copies, Ordering::Relaxed);
         COPY_COUNTS[2 * CopyClass::Heap as usize + 1].fetch_add(sent_bytes, Ordering::Relaxed);
+        static SCATTER_LOG: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+        let calls = SCATTER_LOG[0].fetch_add(1, Ordering::Relaxed) + 1;
+        SCATTER_LOG[1].fetch_add(entries_len as u64, Ordering::Relaxed);
+        SCATTER_LOG[2].fetch_add(sent_bytes, Ordering::Relaxed);
+        SCATTER_LOG[3].fetch_add(used_groups as u64, Ordering::Relaxed);
+        SCATTER_LOG[4].fetch_add(sent_copies, Ordering::Relaxed);
+        if calls % 120 == 0 {
+            let entries = SCATTER_LOG[1].swap(0, Ordering::Relaxed);
+            let bytes = SCATTER_LOG[2].swap(0, Ordering::Relaxed);
+            let groups = SCATTER_LOG[3].swap(0, Ordering::Relaxed);
+            let copies_n = SCATTER_LOG[4].swap(0, Ordering::Relaxed);
+            tracing::info!(
+                calls = 120,
+                copies_per_call = copies_n / 120,
+                entries_per_call = entries / 120,
+                src_groups_per_call = groups / 120,
+                kb_per_call = bytes / (120 * 1024),
+                "heap scatter stats"
+            );
+        }
         true
     }
 
@@ -8073,13 +8193,9 @@ impl Host {
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
-        for handle in drained.mirrors {
-            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
-        }
+        crate::descriptor::remake_batch(&drained.mirrors, crate::descriptor::host::By::Drain, false);
         // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
-        for handle in drained.remakes {
-            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
-        }
+        crate::descriptor::remake_batch(&drained.remakes, crate::descriptor::host::By::Drain, true);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -8383,9 +8499,7 @@ impl Host {
         drop(shows);
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
-        for slot in slots {
-            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-        }
+        crate::descriptor::remake_batch(&slots, crate::descriptor::host::By::Drain, true);
     }
 
     /// Ahead of submission `number`'s lists: the uploads of
@@ -14628,26 +14742,43 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
+            // One sample per title present. Do not count interpolated frames.
+            lab_frame(dt_us, frame_draws as u64, h_us);
             let thresh = hitch_threshold_us();
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
-                // Samples overlap across workers and nested waits. They
-                // cannot be summed or subtracted from wall-clock time.
-                tracing::warn!(
-                    dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
-                    present_ms = format_args!("{:.1}", h_us[HITCH_PRESENT] as f64 / 1e3),
-                    dlssfg_ms = format_args!("{:.1}", h_us[HITCH_DLSSFG] as f64 / 1e3),
-                    prep_ms = format_args!("{:.1}", h_us[HITCH_PREP] as f64 / 1e3),
-                    pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
-                    gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
-                    thin_wait_ms = format_args!("{:.1}", h_us[HITCH_THIN_WAIT] as f64 / 1e3),
-                    reflex_ms = format_args!("{:.1}", h_us[HITCH_REFLEX] as f64 / 1e3),
-                    frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
-                    heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),
-                    pso_wait_ms = format_args!("{:.1}", h_us[HITCH_PSO_WAIT] as f64 / 1e3),
-                    draws = frame_draws,
-                    making = crate::pipeline::making(),
-                    "hitch: frame interval exceeded threshold"
-                );
+                // Keep severe stalls (>= 250 ms) immediate; throttle routine slow
+                // frames to at most 1 WARN/s so logs stay compact and readable.
+                static LAST_HITCH_LOG_NS: AtomicU64 = AtomicU64::new(0);
+                static SUPPRESSED_HITCHES: AtomicU64 = AtomicU64::new(0);
+                static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+                let now_ns = now.duration_since(*ORIGIN.get_or_init(|| now)).as_nanos() as u64;
+                let severe = u64::from(dt_us) >= 250_000;
+                let prev_ns = LAST_HITCH_LOG_NS.load(Ordering::Relaxed);
+                if severe || prev_ns == 0 || now_ns.saturating_sub(prev_ns) >= 1_000_000_000 {
+                    LAST_HITCH_LOG_NS.store(now_ns, Ordering::Relaxed);
+                    let suppressed = SUPPRESSED_HITCHES.swap(0, Ordering::Relaxed);
+                    // Samples overlap across workers and nested waits. They
+                    // cannot be summed or subtracted from wall-clock time.
+                    tracing::warn!(
+                        dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
+                        present_ms = format_args!("{:.1}", h_us[HITCH_PRESENT] as f64 / 1e3),
+                        dlssfg_ms = format_args!("{:.1}", h_us[HITCH_DLSSFG] as f64 / 1e3),
+                        prep_ms = format_args!("{:.1}", h_us[HITCH_PREP] as f64 / 1e3),
+                        pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
+                        gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
+                        thin_wait_ms = format_args!("{:.1}", h_us[HITCH_THIN_WAIT] as f64 / 1e3),
+                        reflex_ms = format_args!("{:.1}", h_us[HITCH_REFLEX] as f64 / 1e3),
+                        frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
+                        heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),
+                        pso_wait_ms = format_args!("{:.1}", h_us[HITCH_PSO_WAIT] as f64 / 1e3),
+                        draws = frame_draws,
+                        making = crate::pipeline::making(),
+                        suppressed,
+                        "hitch: frame interval exceeded threshold"
+                    );
+                } else {
+                    SUPPRESSED_HITCHES.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]

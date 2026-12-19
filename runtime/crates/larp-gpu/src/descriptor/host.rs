@@ -1985,10 +1985,10 @@ impl HostHeap {
     /// again, changed or not (`super::remake`), as `by` makes it: as
     /// [`HostHeap::mirror_by`], with the record taken for changed
     /// ([`HostHeap::make_from`]'s `again`).
-    pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
+    pub(crate) fn remake(&self, index: u32, handle: u64, by: By, refresh: Option<bool>) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true);
+        let _ = self.make_from(index, handle, by, true, refresh);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -2002,7 +2002,7 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false)
+        self.make_from(index, handle, by, false, None)
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -2020,7 +2020,7 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+    fn make_from(&self, index: u32, handle: u64, by: By, again: bool, refresh: Option<bool>) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
@@ -2200,7 +2200,17 @@ impl HostHeap {
             // the slot is made of it.)
             let mut judged = None;
             if event {
-                match crate::texevents::hold(handle, key, &view, for_draw) {
+                use crate::texevents::HoldFor;
+                let reason = match (by, refresh) {
+                    (By::Drain, Some(force_level_refresh)) => HoldFor::Drain {
+                        same_key: made.get() == key,
+                        force_level_refresh,
+                    },
+                    _ if for_draw => HoldFor::Draw,
+                    _ => HoldFor::Write,
+                };
+                match crate::texevents::hold(handle, key, &view, reason) {
+                    crate::texevents::Hold::Unchanged => return Some(view),
                     crate::texevents::Hold::Keep => {
                         // Made again and kept: the slot shows what it was
                         // made of from this record, which names another

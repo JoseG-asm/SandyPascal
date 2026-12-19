@@ -9,6 +9,10 @@ $options=@('--locked','-j','1')
 if(!$DebugBuild){$options+='--release'}
 $assets='D3D12','SDL3.dll','shader-replace','fsr','bindings.ini','cs-names.tsv','sdl3-license.txt'
 foreach($asset in $assets){if(!(Test-Path -LiteralPath (Join-Path $source $asset))){throw "Missing $asset"}}
+foreach($line in Get-Content launcher/app/shaders.sha256){
+ $hash,$name=$line -split '  ',2
+ if((Get-FileHash -LiteralPath (Join-Path $source "shader-replace/$name")).Hash -ne $hash){throw "Shader mismatch: $name"}
+}
 if(!$env:DXC){
  $env:DXC=Get-ChildItem -Path 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe' | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
 }
@@ -35,11 +39,12 @@ New-Item -ItemType Directory -Force package/runtime,package/assets | Out-Null
 foreach($item in $assets){Copy-Item -LiteralPath (Join-Path $source $item) -Destination package/runtime -Recurse -Force}
 Copy-Item "launcher/target/$flavour/SandyPascal-Launcher.exe" package/SandyPascal.exe
 Copy-Item "launcher/target/$flavour/sandypascal-rpc.exe" package/sp-presence.exe
-Copy-Item launcher/assets/discord-logo-512.png package/assets/
+if(Test-Path launcher/assets/discord-logo-512.png){Copy-Item launcher/assets/discord-logo-512.png package/assets/}
 Copy-Item "runtime/target/$flavour/vodka.exe" package/runtime/
 Copy-Item runtime/LICENSE,README.md package/
 # Preserve verified Pascal shader-replace from $Dependencies (do not overwrite with runtime/target/shader-replace)
 if((& ./package/runtime/vodka.exe sp-protocol) -ne 'sp-runtime-1'){throw 'Invalid runtime'}
+if((& ./package/runtime/vodka.exe sp-version) -ne '1.0.3'){throw 'Runtime version mismatch'}
 $staging=New-Item -ItemType Directory -Path (Join-Path $PWD ("package/defaults-"+[Guid]::NewGuid()))
 Push-Location $staging.FullName
 try{

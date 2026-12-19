@@ -1686,10 +1686,11 @@ dependencies = [
 
 [[package]]
 name = "sandypascal-launcher"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "tao",
  "windows-sys 0.61.2",
  "winresource",

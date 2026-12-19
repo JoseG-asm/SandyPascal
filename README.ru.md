@@ -1,6 +1,6 @@
-# SandyPascal Edition · v1.0.1 Beta
+# SandyPascal Edition · v1.0.3 Beta
 
-[English](README.md) · **[Скачать SandyPascal.exe](https://github.com/alerthw/SandyPascal/releases/download/v1.0.1/SandyPascal.exe)** · [Переносимый ZIP](https://github.com/alerthw/SandyPascal/releases/download/v1.0.1/SandyPascal-v1.0.1-Beta-win64.zip)
+[English](README.md) · **[Скачать SandyPascal.exe](https://github.com/alerthw/SandyPascal/releases/download/v1.0.3/SandyPascal.exe)** · [Переносимый ZIP](https://github.com/alerthw/SandyPascal/releases/download/v1.0.3/SandyPascal-v1.0.3-win64.zip)
 
 Неофициальный лаунчер и адаптированный runtime VODKA для Windows x64. Помогает выбрать видеокарту и режим совместимости для процессоров без AVX2 и видеокарт без Mesh Shaders. Проект не связан с Rockstar Games или Take-Two.
 
@@ -9,9 +9,13 @@
 
 ![Главное окно](docs/home-ru.png)
 
+## Обновление до 1.0.3
+
+Запустите новый EXE или распакуйте весь ZIP в новую папку. Лаунчер, runtime и шейдеры должны быть одной версии. При первом запуске кэш конвейеров создастся заново. В режиме Auto для AMD, Intel и неопознанных адаптеров отключены асинхронные вычисления. Игровая проверка на Radeon и Intel ещё нужна. Команда `SandyPascal.exe --preflight` из распакованного ZIP проверяет профиль оборудования, версию runtime и хеши шейдеров без запуска игры.
+
 ## Первый запуск
 
-1. **Скачайте и откройте SandyPascal.exe.** Внутри уже есть runtime. При первом запуске программа распакует его в %LOCALAPPDATA%\SandyPascalEdition\versions\1.0.1. Для одиночного EXE нужен .NET Framework 4.8.
+1. **Скачайте и откройте SandyPascal.exe.** Внутри уже есть runtime. При первом запуске программа распакует его в %LOCALAPPDATA%\SandyPascalEdition\versions\1.0.3. Для одиночного EXE нужен .NET Framework 4.8.
 2. **Проверьте найденную папку** или нажмите «Выбрать файл…» и укажите game_scarlett_master.exe. Оставьте автоматические настройки и нажмите «Подтвердить и продолжить».
 3. **Нажмите «Играть».** Папка сохранится для этого ПК. Первая подготовка шейдеров и графических конвейеров может занять время. F9 показывает статистику, F10 открывает настройки.
 
@@ -26,7 +30,7 @@
 - **Не нашлась игра.** Поиск проверяет папки рядом с программой и локальные фиксированные диски, пропуская системные каталоги. Можно вручную вставить полный путь к папке или EXE. Для смены установки откройте «Папка игры и профиль».
 - **Не хватает архива.** Проверьте, что рядом с EXE доступны папка pack и архивы RPF. Лаунчер не перемещает файлы игры и не загружает отсутствующие ресурсы.
 - **Не открывается окно.** Проверьте установку [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
-- **Ошибка совместимости.** Требуются Windows x64, AVX и SSE4.2 с поддержкой ОС, совместимый драйвер D3D12, WaveOps и Shader Model 6.6. Если GPU несколько, проверьте выбранный адаптер. Принудительный Native доступен только при поддержке соответствующих функций.
+- **Ошибка совместимости.** Требуются Windows x64, AVX и SSE4.2 с поддержкой ОС, совместимый драйвер D3D12 с Enhanced Barriers, Wave32 и Shader Model 6.6. Если GPU несколько, проверьте выбранный адаптер. Принудительный Native доступен только при поддержке соответствующих функций.
 - **Сообщить об ошибке.** Откройте [Issues](https://github.com/alerthw/SandyPascal/issues), опишите шаги, версию Windows, CPU, GPU и драйвер. Удалите из фрагментов логов имена, пути и идентификаторы. Не публикуйте файлы игры и сохранения.
 
 ## Данные и ограничения беты

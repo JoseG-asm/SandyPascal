@@ -10,6 +10,16 @@
 #include <unordered_map>
 #include <vector>
 
+// Only the diagnostic report reads the totals. In normal play these
+// counters serve as once flags. Avoid a shared locked RMW per guest fault.
+namespace sandy_lab {
+inline std::atomic<bool> profile{false};
+inline bool first(std::atomic<uint64_t>& count) noexcept {
+    if (!profile.load(std::memory_order_relaxed) &&
+        count.load(std::memory_order_relaxed) != 0) return false;
+    return count.fetch_add(1, std::memory_order_relaxed) == 0;
+}
+}
 #include "isa_jit_patch.h"
 
 namespace {
@@ -278,6 +288,7 @@ extern "C" int sandy_install() noexcept {
     if ((GetEnabledXStateFeatures() & XSTATE_MASK_AVX) == 0) return 0;
     static const auto cookie = []() {
         if (ud_profile_enabled()) {
+            sandy_lab::profile.store(true, std::memory_order_relaxed);
             std::atexit([]() { dump_ud_profile(true); });
         }
         return AddVectoredExceptionHandler(1, emulate_guest);

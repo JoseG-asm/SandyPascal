@@ -1,3 +1,4 @@
+#include "no_rt_sun_shadow.hlsli"
 // a41f0b553a07e79d, compute: RTShadowTrace32TemporalHQ_OneOver2RPP_TiledFarOnly.
 //
 // The layer's translation of the console program, its walks left in, turned into HLSL

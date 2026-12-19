@@ -27,6 +27,32 @@ const LIVE: u8 = 2;
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
 /// Defaults to 512 on <=12T CPUs to avoid over-splitting into 6-8 submits/frame
 /// while CPU-bound, and 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
+// Adapted from skuza-oss/vodka 75441f26. Use a depth hint only after
+// rejecting cheap lists. The ordinary unsplit submission retains its order.
+fn split_allowed(sent: u64, cap: u64, completed: impl FnOnce() -> u64) -> bool {
+    cap == 0 || sent < cap || sent.saturating_sub(completed()) < cap
+}
+
+fn queue_shallow(host: &super::Host, queue: usize) -> bool {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    let cap = *CAP.get_or_init(|| std::env::var("LARP_SEND_AS_PREPARED_MAX_INFLIGHT")
+        .ok().and_then(|s| s.trim().parse().ok()).unwrap_or(2));
+    let sent = host.signalled[queue].load(std::sync::atomic::Ordering::Acquire);
+    split_allowed(sent, cap, || {
+        // SAFETY: the Host holds the fence for the duration of this query.
+        unsafe { host.fences[queue].GetCompletedValue() }
+    })
+}
+
+#[test]
+fn lab_queue_gate() {
+    assert!(split_allowed(100, 0, || panic!()));
+    assert!(split_allowed(1, 2, || panic!()));
+    assert!(!split_allowed(7, 2, || 5));
+    assert!(split_allowed(7, 2, || 6));
+    assert!(split_allowed(7, 2, || 8));
+}
+
 fn min_weight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
@@ -489,6 +515,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(SMALL, 1);
         return false;
     }
+    if !queue_shallow(host, queue) { return false; }
     let planning = Instant::now();
     let submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
     let plan = plan_with(lists, threshold);
@@ -553,6 +580,9 @@ pub(crate) fn execute_ahead(
     let weight = host_weight(taken.iter().map(crate::list::Detached::host), threshold);
     if weight < threshold {
         add(SMALL, 1);
+        return host.execute_late(taken, order, queue, [0; 2]);
+    }
+    if !queue_shallow(host, queue) {
         return host.execute_late(taken, order, queue, [0; 2]);
     }
     let planning = Instant::now();

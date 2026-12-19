@@ -238,7 +238,6 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
         .env("LARP_CACHE_DIR", &cache_dir)
         .env("LARP_DATA_DIR", &data_dir)
         .env("VODKA_LOG_DIR", &logs_dir)
-        .env("LARP_SHADER_REPLACE", paths.vodka_dir.join("shader-replace"))
         .env("LARP_FSR_PATH", paths.vodka_dir.join("fsr"))
         .env("LARP_ASYNC_COMPUTE", b(eng.async_compute))
         .env("LARP_SUBMIT_AHEAD", b(eng.submit_ahead))
@@ -471,6 +470,21 @@ fn apply_win11_obsidian_frame(window: &tao::window::Window) {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--preflight")) {
+        let p = Paths::detect();
+        let mut cmd = Command::new(p.vodka_dir.join("vodka.exe"));
+        match portable::plan(&p).and_then(|plan| portable::configure(&mut cmd, &p, &plan)) {
+            Ok(()) => {
+                for (key, value) in cmd.get_envs() {
+                    if let Some(v) = value {
+                        println!("{}={}", key.to_string_lossy(), v.to_string_lossy());
+                    }
+                }
+            }
+            Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+        }
+        return;
+    }
     if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--inspect")) {
         let p=Paths::detect();
         match portable::platform(&p) {

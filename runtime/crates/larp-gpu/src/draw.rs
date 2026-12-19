@@ -473,7 +473,7 @@ pub(crate) struct State {
     /// ([`Seen`]).
     seen: Seen,
     /// Root UAVs bound as one-view tables in this list: (title heap, title
-    /// address; 0 for none, 0) → dynamic slot, and the host copy the slot
+    /// address; 0 for none, 0) в†’ dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
     root_uav_slots: crate::host::FastMap<(usize, u64, u64), RootSlot>,
@@ -1753,9 +1753,9 @@ const LIST_MOST: u32 = 1 << 14;
 
 /// How many of the entries of `table`, a handle that lies in `heap`
 /// ([`crate::descriptor::Heap::index`]), lie in the heap: the first so
-/// many. Entry k, at `table` + 32·k, is at or past the heap's start as
+/// many. Entry k, at `table` + 32В·k, is at or past the heap's start as
 /// `table` is, so it lies in the heap exactly when it is below the heap's
-/// end ([`crate::descriptor::Heap::end`]): when k < ceil((end − table) / 32).
+/// end ([`crate::descriptor::Heap::end`]): when k < ceil((end в€’ table) / 32).
 /// Found once for a table, so that no entry's test divides; past these, an
 /// entry has no record (`State::list_entry` names the null slot).
 fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
@@ -2212,7 +2212,7 @@ struct Span<T = crate::shadow::Shadow> {
 /// pass ([`Picks`]). A heap's entry is dropped with the heap
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
 /// for the run, and a recycled `HostHeap` address would reuse stale passes,
-/// slots, spans and copies — the stale state is the worse half of the bug.
+/// slots, spans and copies вЂ” the stale state is the worse half of the bug.
 static HEAP_PICKS: std::sync::Mutex<Option<crate::host::FastMap<usize, Picks>>> =
     std::sync::Mutex::new(None);
 
@@ -4022,7 +4022,7 @@ impl State {
             self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
         }
         // Hoist per-draw invariant view-heap and live-serial setup once across
-        // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
+        // all stages (VS/MS + PS) instead of repeating it 2вЂ“3Г— per draw.
         let list_ctx = if p.stages.iter().any(|s| s.plan.lists) {
             match self.heaps[0] {
                 0 => None,
@@ -6486,7 +6486,7 @@ impl State {
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // Expanded zero-copy standing-table fast path: ~95%+ of binds reuse a
             // standing table without acquiring `thin::table_reading` RwLock,
-            // without `lent` / 2× `built_mut` / 2× 256B `mem::replace`, and
+            // without `lent` / 2Г— `built_mut` / 2Г— 256B `mem::replace`, and
             // without calling `stand()`. Handles clean count changes, non-zero
             // `built.owed` with no stage overlap, and non-empty `built.bytes`
             // with no slot-bit overlap.
@@ -6670,15 +6670,28 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for &(k, kind, entry) in viewed.iter() {
-                    let record = if persistent {
-                        snapshot.entries[entry]
-                    } else {
-                        crate::descriptor::record_words(table + u64::from(k) * 32)
-                    };
-                    let word = self.view_entry(list, host, heap_key, record, kind)?;
-                    if let Some(w) = words.get_mut(start + k as usize) {
-                        *w = word;
+                if persistent {
+                    for &(k, kind, entry) in viewed.iter() {
+                        let record = snapshot.entries[entry];
+                        let word = self.view_entry(list, host, heap_key, record, kind)?;
+                        if let Some(w) = words.get_mut(start + k as usize) {
+                            *w = word;
+                        }
+                    }
+                } else {
+                    let mut handles = [0u64; 32];
+                    let mut records = [[0u64; 4]; 32];
+                    for chunk in viewed.chunks(32) {
+                        for (h, &(k, _, _)) in handles.iter_mut().zip(chunk) {
+                            *h = table.checked_add(u64::from(k) * 32).unwrap_or(0);
+                        }
+                        crate::descriptor::read_records_handles(&handles[..chunk.len()], &mut records[..chunk.len()]);
+                        for (&(k, kind, _), &record) in chunk.iter().zip(&records[..chunk.len()]) {
+                            let word = self.view_entry(list, host, heap_key, record, kind)?;
+                            if let Some(w) = words.get_mut(start + k as usize) {
+                                *w = word;
+                            }
+                        }
                     }
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
@@ -9593,26 +9606,24 @@ pub(crate) fn dead_compute(p: &HostPipeline) -> bool {
     !t.replaced && !t.stores && !t.stores_images && !t.stores_by_address
 }
 
-fn env_flag_default_on(name: &str) -> bool {
-    match std::env::var(name).ok().as_deref().map(str::trim) {
-        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
-        _ => true,
-    }
+// These skips can remove scene lighting on hardware without a built BVH.
+fn rt_skip_opt_in(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 fn skip_unbuilt_rt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_flag_default_on("LARP_SKIP_UNBUILT_RT"))
+    *ON.get_or_init(|| rt_skip_opt_in("LARP_SKIP_UNBUILT_RT"))
 }
 
 fn skip_rt_shadow_prep() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_flag_default_on("LARP_SKIP_RT_SHADOW_PREP"))
+    *ON.get_or_init(|| rt_skip_opt_in("LARP_SKIP_RT_SHADOW_PREP"))
 }
 
 fn skip_dead_rt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_flag_default_on("LARP_SKIP_DEAD_RT"))
+    *ON.get_or_init(|| rt_skip_opt_in("LARP_SKIP_DEAD_RT"))
 }
 
 fn log_rt_skip_once(hash: &str, reason: &str) {

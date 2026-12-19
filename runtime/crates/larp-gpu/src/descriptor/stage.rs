@@ -1715,6 +1715,59 @@ fn put_kept(page: &Page, e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kep
     old
 }
 
+const ENTRY_SPINS: usize = 96;
+
+enum EntryTurn<'a> {
+    Held(std::sync::MutexGuard<'a, Option<Arc<Kept>>>),
+    Answered(*const Kept),
+    Busy,
+}
+
+/// Only a live list can use an answer read without the entry lock.
+fn entry_turn(e: &Entry, generation: u32, words: Option<u64>) -> EntryTurn<'_> {
+    static DIRECT: OnceLock<bool> = OnceLock::new();
+    if !*DIRECT.get_or_init(|| {
+        std::env::var("LARP_ENTRY_BUSY_DIRECT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+    }) {
+        return EntryTurn::Held(e.kept.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+    for spin in 0..ENTRY_SPINS {
+        match e.kept.try_lock() {
+            Ok(g) => return EntryTurn::Held(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return EntryTurn::Held(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        // The maker stores the place before publishing the key.
+        if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, words) {
+            return EntryTurn::Answered(kept);
+        }
+        if spin == ENTRY_SPINS / 2 {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+    EntryTurn::Busy
+}
+
+fn table_answer(e: &Entry, kept: *const Kept, now: u64) -> Got {
+    touch(&e.used, now);
+    Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
+}
+
+/// A contended maker keeps exclusive publication rights. This list uses
+/// its own slot, just as when there is no free staging slot.
+fn busy_entry(view: Option<View>) -> Got {
+    count(N::EntryBusy);
+    match view {
+        Some(view) if is_other(&view) => Got::Other(view),
+        Some(view) => Got::Direct(view),
+        None => Got::Gone,
+    }
+}
+
 /// The kept view of table entry `i` at `generation`, found or made now.
 fn take_kept(i: u32, generation: u32) -> Got {
     let now = now();
@@ -1730,17 +1783,30 @@ fn take_kept(i: u32, generation: u32) -> Got {
         };
     };
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, None) {
-        touch(&e.used, now);
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        return table_answer(e, kept, now);
     }
-    // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    // A generation names one immutable view. Prefetch before taking the
+    // entry lock and keep the release check after publication.
+    let view = view_at(i, generation);
+    let turn = entry_turn(e, generation, None);
+    // Release may have finished retirement while we waited. Never use a
+    // prefetched resource pointer or replace a newer generation in that case.
+    let current = e.generation.load(Acquire);
+    if current != 0 && current != generation {
+        count(N::Gone);
+        return Got::Gone;
+    }
+    let mut held = match turn {
+        EntryTurn::Held(held) => held,
+        EntryTurn::Answered(kept) => return table_answer(e, kept, now),
+        EntryTurn::Busy => return busy_entry(view),
+    };
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
         touch(&e.used, now);
         return Got::Staged(Taken::kept(kept, Found::Table, false));
     }
-    let Some(view) = view_at(i, generation) else {
+    let Some(view) = view else {
         count(N::Gone);
         return Got::Gone;
     };
@@ -1803,11 +1869,16 @@ fn take_entry(r: &Record, make: bool) -> Got {
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
     let now = now();
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
-        touch(&e.used, now);
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        return table_answer(e, kept, now);
     }
-    // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    // A generation names one immutable view. Prefetch before taking the
+    // entry lock and keep the release check after publication.
+    let view = make.then(|| view_at(r.i, r.generation)).flatten();
+    let mut held = match entry_turn(e, generation, Some(words)) {
+        EntryTurn::Held(held) => held,
+        EntryTurn::Answered(kept) => return table_answer(e, kept, now),
+        EntryTurn::Busy => return busy_entry(view),
+    };
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
         touch(&e.used, now);
@@ -1823,7 +1894,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
     if !make {
         return Got::Gone;
     }
-    let Some(view) = view_at(r.i, r.generation) else {
+    let Some(view) = view else {
         count(N::Gone);
         return Got::Gone;
     };
@@ -2332,6 +2403,7 @@ impl Mine {
 pub(crate) fn forgot(i: u32, generation: u32) {
     count(N::Releases);
     if let Some(e) = entry_made(i) {
+        e.generation.store(((generation + 1) & super::GENERATIONS).max(1), Release);
         let key = e.key.load(Acquire);
         if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
             moved_now();
@@ -2650,7 +2722,8 @@ enum N {
     MetPlaced = 41,
     /// Changes of mip handles, tracked separately from SEQ.
     MipChanges = 42,
-    End = 43,
+    EntryBusy = 43,
+    End = 44,
 }
 
 #[cfg(feature = "diagnostics")]
@@ -3203,5 +3276,20 @@ mod tests {
             dt_new_hit.as_secs_f64() * 1e6 / iters as f64,
             dt_old_hit.as_secs_f64() / dt_new_hit.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn busy_entry_returns_direct_or_other_or_gone_and_takes_poisoned_lock() {
+        assert!(matches!(busy_entry(None), Got::Gone));
+        assert!(matches!(busy_entry(Some(View::Constant(1, 2))), Got::Other(_)));
+        assert!(matches!(busy_entry(Some(View::Shader(77, None))), Got::Direct(View::Shader(77, None))));
+
+        let e = Entry::default();
+        assert!(std::panic::catch_unwind(|| {
+            let _held = e.kept.lock().unwrap();
+            panic!("maker unwound");
+        })
+        .is_err());
+        assert!(matches!(entry_turn(&e, 1, None), EntryTurn::Held(_)));
     }
 }

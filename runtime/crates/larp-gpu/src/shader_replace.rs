@@ -313,8 +313,9 @@ const RETIRED: &[&str] = &[
     // retired mesh shaders above) plus hand-written graphics-stage replacements whose constant-row
     // user-data cbuffer reads bypass the #2811 NVIDIA USER_ZERO fix (black objects, red foliage
     // flicker, and tree model swapping on NVIDIA).
-    "64ea0f3428db6a24.pixel",
-    "6539386abadf88c7.pixel",
+    // SandyPascal (from vodka-gtx10 ea34d03 + a19c641): 6539386abadf88c7.pixel and
+    // 64ea0f3428db6a24.pixel (foliage G-buffer) are back with USER_ZERO-safe dynamic row reads
+    // in `prop_foliage_gbuffer.hlsli` (~1.8 ms/frame saved with foliage enabled).
     "43e24028d4a1faef.pixel",
     "43fc2af1f70920f1.pixel",
     "456f02b52910aabc.pixel",

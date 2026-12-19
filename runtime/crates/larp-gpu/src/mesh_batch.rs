@@ -44,6 +44,9 @@ RWStructuredBuffer<uint> dst_args : register(u0);
 RWStructuredBuffer<uint> budget : register(u1);
 
 static const uint BUDGET = 1u << 27;
+#if defined(PASCAL_SHORT)
+#define PASCAL_PREFIX 1
+#endif
 #if defined(PASCAL_PREFIX)
 #define TILE 8
 #define TILES (256 / TILE)
@@ -168,11 +171,23 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (!small && gi < n) {
         uint local = mesh_offset_blocks[gi];
         uint cursor = 0u;
+#ifdef PASCAL_SHORT
+        // Walk only preceding tiles, and stop at the nearest reset.
+        // A local reset means no earlier tile contributes to this start.
+        if (local < 0x80000000u) {
+            [loop] for (uint i = gi / TILE; i != 0u; --i) {
+                uint t = tails[i - 1u];
+                cursor += t & 0x7fffffffu;
+                if (t >= 0x80000000u) break;
+            }
+        }
+#else
         [unroll] for (uint i = 0; i < TILES - 1; ++i) {
             uint t = tails[i];
             uint next = (t >= 0x80000000u) ? (t & 0x7fffffffu) : cursor + t;
             if (i < gi / TILE) cursor = next;
         }
+#endif
         uint start = (local >= 0x80000000u) ? (local & 0x7fffffffu) : cursor + local;
         if (need_blocks != 0u) {
             offset = start;
@@ -352,7 +367,7 @@ pub(crate) fn completed(jobs: u64, tables: u64, large: u64) {
 
 pub(crate) fn report(frames: f64) {
     let [jobs, tables, large] = COMPLETED.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
-    let mode = ["inactive", "serial", "segments", "prefix"][MODE.load(Ordering::Relaxed) as usize];
+    let mode = ["inactive", "serial", "segments", "prefix", "short-prefix"][MODE.load(Ordering::Relaxed) as usize];
     tracing::info!(
         "mesh pack GPU completed: mode={mode} jobs={jobs} tables={tables} tables_over_8={large} frames={frames:.0}"
     );
@@ -371,6 +386,7 @@ fn packer() -> Option<&'static Packer> {
     static MADE: std::sync::OnceLock<Option<Packer>> = std::sync::OnceLock::new();
     MADE.get_or_init(|| {
         let mode = match std::env::var("LARP_MESH_SEGMENTS").as_deref() {
+            Ok("3") => Some("PASCAL_SHORT"),
             Ok("2") => Some("PASCAL_PREFIX"),
             Ok("1") => Some("PASCAL_SEGMENTS"),
             _ => None,
@@ -465,6 +481,7 @@ fn make_packer(mode: Option<&str>) -> windows::core::Result<Packer> {
             ..Default::default()
         })?;
         MODE.store(match mode {
+            Some("PASCAL_SHORT") => 4,
             Some("PASCAL_PREFIX") => 3,
             Some("PASCAL_SEGMENTS") => 2,
             _ => 1,
@@ -599,10 +616,8 @@ impl Table {
         // SAFETY: slot `i < JOBS` inside mapped `TABLE_BYTES`.
         unsafe {
             let entry = table.add(4 + 4 * i as usize);
-            entry.add(0).write_volatile(w0);
-            entry.add(1).write_volatile(off);
-            entry.add(2).write_volatile(rel_dst);
-            entry.add(3).write_volatile(w3);
+            // All four words are adjacent and have the same lifetime.
+            entry.cast::<[u32; 4]>().write_volatile([w0, off, rel_dst, w3]);
             table.write_volatile(self.count);
         }
         list.zones.mesh_job(i);
@@ -659,8 +674,8 @@ fn pascal_packed_mesh_on_gpu() {
         }).unwrap();
         assert_eq!(at, offset + u64::from(SLOT) * u64::from(i));
     }
-    if std::env::var("LARP_MESH_SEGMENTS").as_deref() == Ok("2") {
-        assert_eq!(MODE.load(Ordering::Relaxed), 3, "prefix unexpectedly fell back");
+    if matches!(std::env::var("LARP_MESH_SEGMENTS").as_deref(), Ok("2" | "3")) {
+        assert_eq!(MODE.load(Ordering::Relaxed), if std::env::var("LARP_MESH_SEGMENTS").as_deref() == Ok("3") { 4 } else { 3 }, "prefix unexpectedly fell back");
     }
     let bytes = u64::from(SLOT) * u64::from(JOBS);
     let readback = host.read_back_buffer(Pool::Bind, bytes).unwrap();

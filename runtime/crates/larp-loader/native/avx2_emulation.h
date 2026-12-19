@@ -1058,7 +1058,7 @@ inline LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
-    if (count(d.cat).fetch_add(1, std::memory_order_relaxed) == 0)
+    if (sandy_lab::first(count(d.cat)))
         std::fprintf(stderr, "[rt] cpu: this CPU has no %s; emulating it (first at %p)\n", category_name(d.cat),
                      reinterpret_cast<void*>(fault_rip));
     return EXCEPTION_CONTINUE_EXECUTION;

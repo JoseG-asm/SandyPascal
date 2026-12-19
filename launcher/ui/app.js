@@ -856,11 +856,11 @@
     const engine=document.querySelector('#panel-engine .panel-sub');
     if(engine && c.mode!=='custom')engine.textContent='Для ручной настройки рендера выберите пользовательский профиль внизу слева. Звук и ввод доступны во всех профилях.';
     el('hardware').textContent=h.cpu+' · '+h.cores+' ядер / '+h.threads+' потоков · RAM '+h.ram+' МиБ · Windows '+h.os+'\n'+(g?g.name+' · '+g.arch+' · '+g.vram+' МиБ'+(g.bandwidth?' · '+Math.round(g.bandwidth/1000)+' ГБ/с':'')+(g.driver?' · '+g.driver:''):'—')+'\nИгра '+(h.storage[0]?.type||'—')+' · Кэш '+(h.storage[1]?.type||'—')+' · Экран '+h.width+'×'+h.height;
-    const tune = a ? (' · Subrender ' + (a.subrender || '—') + ' / Thin ' + (a.thin || '—') + ' · Async ' + (a.async_compute === false ? 'off' : 'on') + ' · HS=0') : '';
+    const tune = a && a.scale !== "F10" ? (' · Subrender ' + (a.subrender || '—') + ' / Thin ' + (a.thin || '—') + ' · Async ' + (a.async_compute === false ? 'off' : 'on') + ' · HS=0') : '';
     el('resolved').textContent=error||('Профиль · CPU '+a.cpu+' · Mesh '+a.mesh+' · '+(a.scale==='F10'?'F10':a.resolution+' · '+a.scale+' ('+(a.scale_num||a.scale)+') · '+a.workers+' PSO')+tune+'\nВозможное ограничение · '+a.limit);
     const sceneLine = el('scene-line');
     if (sceneLine && !error && a) {
-      sceneLine.textContent = 'Автонастройка: ' + h.cores + 'C/' + h.threads + 'T · Subrender ' + a.subrender + ' / Thin ' + a.thin + ' · Async ' + (a.async_compute === false ? 'off' : 'on') + (a.scale !== 'F10' ? ' · FSR ' + a.scale + ' (' + a.scale_num + ')' : '') + ' · HS=0';
+      sceneLine.textContent = a.scale === 'F10' ? 'F10' : 'Автонастройка: ' + h.cores + 'C/' + h.threads + 'T · Subrender ' + a.subrender + ' / Thin ' + a.thin + ' · Async ' + (a.async_compute === false ? 'off' : 'on') + (a.scale !== 'F10' ? ' · FSR ' + a.scale + ' (' + a.scale_num + ')' : '') + ' · HS=0';
     }
     document.querySelector('.hw-line:last-child .hw-v').textContent=fields.mode.selectedOptions[0]?.text||'Профиль';
     el('hero-subtitle').textContent='Xbox Series S Recomp · '+(a&&a.scale!=='F10'?a.resolution.replace('x','×'):'F10')+' · Нативный ПК-ввод';

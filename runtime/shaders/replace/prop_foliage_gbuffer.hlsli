@@ -111,10 +111,16 @@ struct PSOutput
 
 PSOutput main(PSInput inp)
 {
-    const uint tabA       = ud[2].x;
-    const uint tabB       = ud[2].y;
-    const uint tabC       = ud[2].z;
-    const uint matByteOff = ud[3].z;
+    // NVIDIA (LarpCity #2811, `USER_ZERO`): in pixel programs of mesh-shader pipelines the
+    // driver can return stale values for root-constant reads at a row fixed in the code. A row
+    // the compiler cannot know (always 0 here: SV_Position is never negative) reads right.
+    const uint udRow      = (inp.svPos.x < 0.0f) ? 1u : 0u;
+    const uint4 ud2       = ud[2u + udRow];
+    const uint4 ud3       = ud[3u - udRow];   // (stays inside ud[4])
+    const uint tabA       = ud2.x;
+    const uint tabB       = ud2.y;
+    const uint tabC       = ud2.z;
+    const uint matByteOff = ud3.z;
 
     const float2 uv = inp.tc0.xy;
     const float faceSign = (inp.isFrontFace != 0u) ? 1.0f : -1.0f;

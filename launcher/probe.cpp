@@ -91,7 +91,7 @@ int wmain(int argc,wchar_t** argv){
  cout<<"{\"name\":"<<quote(d.Description)<<",\"vendor\":"<<d.VendorId<<",\"device\":"<<d.DeviceId<<",\"sub\":"<<d.SubSysId<<",\"bandwidth\":"<<bandwidth(d.AdapterLuid)
  <<",\"luid\":\""<<l.HighPart<<","<<l.LowPart<<"\",\"driver\":\""<<(v>>48)<<"."<<((v>>32)&65535)<<"."<<((v>>16)&65535)<<"."<<(v&65535)<<"\""
  <<",\"vram\":"<<(d.DedicatedVideoMemory>>20)<<",\"shared\":"<<(d.SharedSystemMemory>>20)<<",\"uma\":"<<bool(arch.UMA)<<",\"dx12\":"<<(capable&&enhanced.EnhancedBarriersSupported)<<",\"sm\":"<<int(model.HighestShaderModel)
- <<",\"wave\":"<<bool(waves.WaveOps)<<",\"lanes\":"<<waves.WaveLaneCountMin<<",\"mesh\":"<<(opt.MeshShaderTier!=D3D12_MESH_SHADER_TIER_NOT_SUPPORTED&&model.HighestShaderModel>=D3D_SHADER_MODEL_6_6)<<"}";
+ <<",\"wave\":"<<bool(waves.WaveOps)<<",\"lanes\":"<<waves.WaveLaneCountMin<<",\"max_lanes\":"<<waves.WaveLaneCountMax<<",\"mesh\":"<<(opt.MeshShaderTier!=D3D12_MESH_SHADER_TIER_NOT_SUPPORTED&&model.HighestShaderModel>=D3D_SHADER_MODEL_6_6)<<"}";
  }
  cout<<"]}\n";
 }

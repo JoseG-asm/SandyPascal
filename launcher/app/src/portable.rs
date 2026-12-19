@@ -58,6 +58,8 @@ pub fn game(p: &Paths) -> PathBuf {
 }
 fn supported(g: &Value) -> bool {
     g["dx12"] == true && g["wave"] == true && number(&g["sm"]) >= 102
+        && number(&g["lanes"]) <= 32
+        && g["max_lanes"].as_u64().is_none_or(|n| n >= 32)
 }
 fn architecture(s: &str) -> &'static str {
     for (k, a) in [
@@ -103,13 +105,13 @@ fn scale_env(scale: &str) -> &'static str {
 }
 fn tune_threads(cores: u64, threads: u64, emulated_cpu: bool) -> (u64, u64) {
     if threads <= 4 {
-        (3, 2)
+        (5, 2)
     } else if cores <= 5 || threads <= 8 {
-        (4, 4)
+        (5, 4)
     } else if cores <= 7 || threads <= 12 {
         (6, 6)
     } else if cores <= 9 || threads <= 16 {
-        (6, if emulated_cpu { 8 } else { 6 })
+        if emulated_cpu { (8, 8) } else { (6, 6) }
     } else {
         (8, 8)
     }
@@ -131,7 +133,7 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
                 number(&g["sm"]),
             )
         })
-        .ok_or("Нет подходящего GPU с SM 6.6, WaveOps и Enhanced Barriers")?;
+        .ok_or("Нет подходящего GPU с SM 6.6, Wave32 и Enhanced Barriers")?;
     let cpu = resolve(text(&c["cpu"]), h["native"] == true, "CPU")?;
     let mesh = resolve(text(&c["mesh"]), g["mesh"] == true, "Mesh")?;
     let cores = number(&h["cores"]).max(1);
@@ -157,7 +159,10 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         _ => return Err("Неизвестный режим".into()),
     };
     let (subrender, thin) = tune_threads(cores, threads, cpu == "emulated");
-    let async_compute = arch != "RDNA";
+    // Do not infer queue safety from a marketing string or an unknown PCI ID.
+    let nvidia = number(&g["vendor"]) == 0x10de;
+    let async_compute = nvidia;
+    let pascal = nvidia && mesh == "emulated" && g["mesh"] == false;
     let w = number(&h["width"]);
     let y = number(&h["height"]);
     let res = [
@@ -181,7 +186,8 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     .map(|p| p.1)
     .unwrap_or("1280x720");
     let workers = threads.saturating_sub(if limited { 3 } else { 2 }).clamp(1, 24).min(cores);
-    let world = if limited { 1 } else { (cores / 4).clamp(1, 4) };
+    let workers = if low || !nvidia { workers.min(4) } else { workers };
+    let world = if limited || low || !nvidia { 1 } else { (cores / 4).clamp(1, 4) };
     let scale_num = if scale == "F10" { "F10" } else { scale_env(scale) };
     Ok(json!({
         "gpu": g,
@@ -193,6 +199,7 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         "subrender": subrender,
         "thin": thin,
         "async_compute": async_compute,
+        "pascal": pascal,
         "heap_scatter": 0,
         "heap_gap": 8192,
         "entry_busy_direct": 1,
@@ -252,6 +259,36 @@ pub fn save(p: &Paths, c: &Value) -> Res<Value> {
         .map_err(|e| e.to_string())?;
     platform(p)
 }
+// An older updater overlays ZIPs, leaving obsolete .views files behind.
+// Build an isolated pack in that case, leaving the user's files intact.
+fn verify_shaders(dir: &std::path::Path) -> Res<bool> {
+    use sha2::{Digest, Sha256};
+    let manifest = include_str!("../shaders.sha256");
+    for entry in manifest.lines() {
+        let (hash, name) = entry.split_once("  ").ok_or("Invalid shader manifest")?;
+        let bytes = fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}. Распакуйте полный ZIP."))?;
+        if format!("{:x}", Sha256::digest(bytes)) != hash {
+            return Err(format!("Повреждён шейдер {name}. Распакуйте полный ZIP в новую папку."));
+        }
+    }
+    Ok(fs::read_dir(dir).map_err(|e| e.to_string())?.count() == manifest.lines().count())
+}
+
+fn shader_pack(src: PathBuf, root: &std::path::Path) -> Res<PathBuf> {
+    if verify_shaders(&src)? { return Ok(src); }
+    let clean = root.join(format!("shaders-{}", env!("CARGO_PKG_VERSION")));
+    if verify_shaders(&clean) == Ok(true) { return Ok(clean); }
+    let stage = root.join(format!("shaders-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+    fs::create_dir(&stage).map_err(|e| e.to_string())?;
+    for line in include_str!("../shaders.sha256").lines() {
+        let (_, name) = line.split_once("  ").ok_or("Invalid shader manifest")?;
+        fs::copy(src.join(name), stage.join(name)).map_err(|e| e.to_string())?;
+    }
+    if !verify_shaders(&stage)? { return Err("Invalid shader pack".into()); }
+    if fs::rename(&stage, &clean).is_ok() { Ok(clean) } else { Ok(stage) }
+}
+
 pub fn plan(p: &Paths) -> Res<Plan> {
     let v = platform(p)?;
     let a = derive(&v["hardware"], &v["config"])?;
@@ -260,19 +297,19 @@ pub fn plan(p: &Paths) -> Res<Plan> {
     }
     let out = Command::new(p.vodka_dir.join("vodka.exe"))
         .current_dir(&p.vodka_dir)
-        .arg("sp-protocol")
+        .arg("sp-version")
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("runtime · {e}"))?;
-    if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "sp-runtime-1" {
-        return Err("Версия runtime несовместима".into());
+    if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != env!("CARGO_PKG_VERSION") {
+        return Err("Версия runtime не совпадает с лаунчером. Распакуйте полный ZIP в новую папку.".into());
     }
     Ok(Plan(a))
 }
 pub fn cache(p: &Paths, plan: &Plan) -> PathBuf {
     let v = &plan.0;
     p.local_root.join("cache").join(format!(
-        "v1-{}-{}-{}-{}",
+        "v103-{}-{}-{}-{}",
         text(&v["gpu"]["id"]),
         text(&v["gpu"]["driver"]),
         text(&v["cpu"]),
@@ -281,7 +318,8 @@ pub fn cache(p: &Paths, plan: &Plan) -> PathBuf {
 }
 pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
     let a = &plan.0;
-    cmd.env("SP_CPU", text(&a["cpu"]))
+    cmd.env("LARP_SHADER_REPLACE", shader_pack(p.vodka_dir.join("shader-replace"), &p.local_root)?)
+        .env("SP_CPU", text(&a["cpu"]))
         .env("SP_MESH", text(&a["mesh"]))
         .env("SP_LUID", text(&a["gpu"]["luid"]))
         .env("SP_TELEMETRY", p.local_root.join("status.json"))
@@ -297,6 +335,16 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             cmd.env("LARP_RESOLUTION", r.value);
         }
     } else {
+        if a["pascal"] == true {
+            cmd.env("LARP_LAZY_PIPELINES", "1")
+                .env("LARP_PIPELINE_WAIT_MS", "8")
+                .env("LARP_MESH_SEGMENTS", "2")
+                .env("LARP_ELIDE_READ_ONLY_CS", "1")
+                .env("LARP_SEND_AS_PREPARED_MIN_WEIGHT", "512")
+                .env("LARP_SKIP_SHADOW_MESH", "pascal");
+        } else {
+            cmd.env("LARP_SKIP_SHADOW_MESH", "0");
+        }
         cmd.env("LARP_PIPELINE_WORKERS", a["workers"].to_string())
             .env("LARP_IN_WORLD_PIPELINE_WORKERS", a["world"].to_string())
             .env("LARP_SUBRENDER_WORKERS", a["subrender"].to_string())
@@ -390,3 +438,37 @@ fn rejects_unsupported_choices() {
 }
 
 pub fn custom(p:&Paths)->bool{ config(p)["mode"]=="custom" }
+
+#[test]
+fn profiles_by_vendor_and_capabilities() {
+    let c = json!({"mode":"auto","gpu":"auto","cpu":"auto","mesh":"auto"});
+    for (vendor, mesh, async_ok, pascal) in [
+        (0x1002, false, false, false), (0x1002, true, false, false),
+        (0x8086, true, false, false), (0x10de, false, true, true),
+        (0x10de, true, true, false), (0, false, false, false)
+    ] {
+        let mut h = json!({"avx":true,"native":false,"cores":4,"threads":4,
+            "gpus":[{"vendor":vendor,"dx12":true,"sm":102,"wave":true,"mesh":mesh,"vram":6144}]});
+        let a = derive(&h,&c).unwrap();
+        assert_eq!(a["async_compute"], async_ok);
+        assert_eq!(a["pascal"], pascal);
+        assert_eq!(a["subrender"], 5);
+        assert_eq!(a["thin"], 2);
+        assert_eq!(a["world"], 1);
+        h["gpus"][0]["lanes"] = json!(64);
+        assert!(derive(&h,&c).is_err());
+        h["gpus"][0]["lanes"] = json!(16);
+        h["gpus"][0]["max_lanes"] = json!(16);
+        assert!(derive(&h,&c).is_err());
+        h["gpus"][0]["max_lanes"] = json!(32);
+        assert!(derive(&h,&c).is_ok());
+        h["gpus"][0]["wave"] = json!(false);
+        assert!(derive(&h,&c).is_err());
+    }
+    assert_eq!(tune_threads(8,16,true), (8,8));
+}
+
+#[test]
+fn rejects_incomplete_shaders() {
+    assert!(verify_shaders(std::path::Path::new("missing-shader-folder")).is_err());
+}
