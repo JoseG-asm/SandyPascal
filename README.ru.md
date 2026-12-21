@@ -1,6 +1,6 @@
-# SandyPascal Edition · v1.0.3 Beta
+# SandyPascal Edition · v1.0.4 Beta
 
-[English](README.md) · **[Скачать SandyPascal.exe](https://github.com/alerthw/SandyPascal/releases/download/v1.0.3/SandyPascal.exe)** · [Переносимый ZIP](https://github.com/alerthw/SandyPascal/releases/download/v1.0.3/SandyPascal-v1.0.3-win64.zip)
+[English](README.md) · **[Скачать SandyPascal.exe](https://github.com/alerthw/SandyPascal/releases/download/v1.0.4/SandyPascal.exe)** · [Переносимый ZIP](https://github.com/alerthw/SandyPascal/releases/download/v1.0.4/SandyPascal-v1.0.4-win64.zip)
 
 Неофициальный лаунчер и адаптированный runtime VODKA для Windows x64. Помогает выбрать видеокарту и режим совместимости для процессоров без AVX2 и видеокарт без Mesh Shaders. Проект не связан с Rockstar Games или Take-Two.
 
@@ -9,13 +9,13 @@
 
 ![Главное окно](docs/home-ru.png)
 
-## Обновление до 1.0.3
+## Обновление до 1.0.4
 
-Запустите новый EXE или распакуйте весь ZIP в новую папку. Лаунчер, runtime и шейдеры должны быть одной версии. При первом запуске кэш конвейеров создастся заново. В режиме Auto для AMD, Intel и неопознанных адаптеров отключены асинхронные вычисления. Игровая проверка на Radeon и Intel ещё нужна. Команда `SandyPascal.exe --preflight` из распакованного ZIP проверяет профиль оборудования, версию runtime и хеши шейдеров без запуска игры.
+Запустите новый EXE или распакуйте весь ZIP в новую папку. Лаунчер, runtime и шейдеры должны быть одной версии. Существующий кэш шейдеров и DirectStorage от 1.0.3 подхватывается автоматически без перекомпиляции. В режиме Auto по умолчанию используется безопасная одиночная графическая очередь (`LARP_ASYNC_COMPUTE=0`) для NVIDIA Pascal/Blackwell, AMD и Intel (убирает вылет `0x887A0001` на катсценах), отключены все RT-skip флаги (без чёрных 3D-экранов), потоки и бюджеты памяти подбираются под любое число ядер (4–32+ потоков), добавлены оптимизации **Hybrid 12** и новое тёмное F10-меню с мышью, 9 безопасными пресетами и лимитами `24/25/28` FPS. Команда `SandyPascal.exe --preflight` из распакованного ZIP проверяет профиль оборудования, версию runtime и хеши шейдеров без запуска игры.
 
 ## Первый запуск
 
-1. **Скачайте и откройте SandyPascal.exe.** Внутри уже есть runtime. При первом запуске программа распакует его в %LOCALAPPDATA%\SandyPascalEdition\versions\1.0.3. Для одиночного EXE нужен .NET Framework 4.8.
+1. **Скачайте и откройте SandyPascal.exe.** Внутри уже есть runtime. При первом запуске программа распакует его в %LOCALAPPDATA%\SandyPascalEdition\versions\1.0.4. Для одиночного EXE нужен .NET Framework 4.8.
 2. **Проверьте найденную папку** или нажмите «Выбрать файл…» и укажите game_scarlett_master.exe. Оставьте автоматические настройки и нажмите «Подтвердить и продолжить».
 3. **Нажмите «Играть».** Папка сохранится для этого ПК. Первая подготовка шейдеров и графических конвейеров может занять время. F9 показывает статистику, F10 открывает настройки.
 
