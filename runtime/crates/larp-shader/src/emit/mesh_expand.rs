@@ -25,10 +25,13 @@ pub(super) struct Layout {
     pub bytes_per_group: u32,
     pub vertices: u32,
     pub primitives: u32,
-    pub prim_bytes: u32,
     pub clip_columns: u8,
-    row_map: [u8; 32],
-    row_stride: u32,
+    /// 16-byte-aligned byte offset from `group_base` for each packed row.
+    row_offset: [u32; 32],
+    /// First present column (`0..4`) in each packed row.
+    row_min_col: [u8; 32],
+    /// Number of contiguous columns (`1..=4`) stored per vertex in each row (0 = absent).
+    row_cols: [u8; 32],
 }
 
 impl Layout {
@@ -86,42 +89,50 @@ impl Layout {
         // written and can be clamped out of the scratch record and draw count.
         let vertices = mesh.max_vertices.min(mesh.threads);
         let primitives = mesh.max_primitives.min(mesh.threads);
-        // Pack only used output rows densely and store them in Structure-of-Arrays
-        // (SoA) order by row (`row * vertices * 16 + vertex * 16`), so all 32 lanes
-        // of a warp write 512 contiguous bytes (4 full 128B cache lines) per row
-        // instead of strided 240-byte AoS stores.
-        let mut present = [false; 32];
+        // Pack only used output rows and only each row's live column span
+        // (`1..=4` dwords/vertex) in Structure-of-Arrays (SoA) order so every
+        // 32-lane warp writes 1/2/3/4 contiguous 128B cache lines per row with
+        // zero wasted padding holes and 100% lossless bit-exact precision.
+        let mut min_col = [4u8; 32];
+        let mut max_col = [0u8; 32];
         for e in outputs {
             if let Some(r) = e.row {
-                present[r as usize] = true;
+                let idx = r as usize;
+                min_col[idx] = min_col[idx].min(e.col);
+                max_col[idx] = max_col[idx].max(e.col + e.cols);
             }
         }
-        let mut row_map = [u8::MAX; 32];
-        let mut used_rows = 0u32;
-        for (r, &has) in present.iter().enumerate() {
-            if has {
-                row_map[r] = used_rows as u8;
-                used_rows += 1;
-            }
-        }
-        let row_stride = vertices * 16;
-        // Align the primitive index section to 16 bytes so `bytes_per_group`,
-        // `vertex_at`, and every 4-component row start on a 16-byte boundary,
-        // enabling 128-bit STG.E.128 / LDG.E.128 vector memory ops on Pascal.
+        // Align the primitive index section and every row start to 16 bytes so
+        // `bytes_per_group` and 4-component rows stay 16B-aligned (STG.E.128 /
+        // LDG.E.128) and 2-component rows stay 8B-aligned (STG.E.64 / LDG.E.64).
         let prim_bytes = (primitives * 4).next_multiple_of(16);
+        let mut row_offset = [0u32; 32];
+        let mut row_min_col = [0u8; 32];
+        let mut row_cols = [0u8; 32];
+        let mut cursor = prim_bytes;
+        for r in 0..32 {
+            if max_col[r] > min_col[r] {
+                let cols = max_col[r] - min_col[r];
+                debug_assert!((1..=4).contains(&cols));
+                row_offset[r] = cursor;
+                row_min_col[r] = min_col[r];
+                row_cols[r] = cols;
+                cursor += (vertices * u32::from(cols) * 4).next_multiple_of(16);
+            }
+        }
         Ok(Self {
-            bytes_per_group: prim_bytes + used_rows * row_stride,
+            bytes_per_group: cursor,
             vertices,
             primitives,
-            prim_bytes,
             clip_columns,
-            row_map,
-            row_stride,
+            row_offset,
+            row_min_col,
+            row_cols,
         })
     }
 
     /// Dwords of thread-group shared memory used for primitive indices plus
-    /// per-vertex position (and optional clip) written flags.
+    /// per-vertex position written+frustum outcode (and optional clip) words.
     pub(super) fn lds_dwords(self) -> u32 {
         self.primitives + self.vertices * (1 + u32::from(self.clip_columns != 0))
     }
@@ -143,15 +154,42 @@ impl Layout {
         offset(s, block, base, primitive, 4, 0)
     }
 
-    pub(super) fn vertex_at(self, s: &mut Shader, block: usize, base: V, vertex: V) -> V {
-        offset(s, block, base, vertex, 16, self.prim_bytes)
+    #[inline]
+    pub(super) fn row_stride_bytes(self, row: usize) -> u32 {
+        u32::from(self.row_cols[row]) * 4
     }
 
-    pub(super) fn component(self, e: &SigElement, col: u8) -> u32 {
+    pub(super) fn row_vertex_at(
+        self,
+        s: &mut Shader,
+        block: usize,
+        base: V,
+        vertex: V,
+        row: usize,
+    ) -> V {
+        let stride = self.row_stride_bytes(row);
+        debug_assert!(stride != 0);
+        offset(s, block, base, vertex, stride, self.row_offset[row])
+    }
+
+    #[inline]
+    pub(super) fn sub_col(self, e: &SigElement, col: u8) -> u8 {
         let row = e.row.expect("packed mesh output") as usize;
-        let packed_row = u32::from(self.row_map[row]);
-        debug_assert_ne!(packed_row, u32::from(u8::MAX));
-        packed_row * self.row_stride + u32::from(e.col + col) * 4
+        debug_assert!(self.row_cols[row] != 0);
+        (e.col + col) - self.row_min_col[row]
+    }
+
+    #[inline]
+    pub(super) fn store_align(self, row: usize, first_sub_col: u8, count: usize) -> u32 {
+        let stride = self.row_stride_bytes(row);
+        let byte_off = u32::from(first_sub_col) * 4;
+        if count == 4 && stride == 16 && byte_off == 0 {
+            16
+        } else if count == 2 && stride.is_multiple_of(8) && byte_off.is_multiple_of(8) {
+            8
+        } else {
+            4
+        }
     }
 }
 
@@ -267,14 +305,15 @@ pub(super) fn vertex_shader(layout: Layout, outputs: Vec<SigElement>) -> HostSha
     let done = s.m.new_block();
     s.m.terminate(b, Term::CondBr(prim_ok, emit_valid, emit_degenerate));
 
-    // The compute epilogue already validated bounds and vertex-written flags
-    // for all three corners in on-chip LDS and wrote `CULLED` for any invalid
-    // primitive, so the vertex shader only unpacks this corner's index.
+    // The compute epilogue already validated bounds, vertex-written flags,
+    // degenerate indices, clip planes, and 5-plane homogeneous frustum outcodes
+    // in on-chip LDS and wrote `CULLED` for any rejected primitive, so the
+    // vertex shader only unpacks this corner's index and pulls surviving data.
     let ten = s.m.i32(10);
     let shift = s.m.bin(emit_valid, Bin::Mul, corner, ten);
     let shifted = s.m.bin(emit_valid, Bin::LShr, packed, shift);
     let index = s.m.bin(emit_valid, Bin::And, shifted, mask);
-    let at = layout.vertex_at(&mut s, emit_valid, base, index);
+    let mut row_at: [Option<V>; 32] = [None; 32];
 
     for id in 0..s.outputs.len() {
         let e = &mut s.outputs[id];
@@ -282,17 +321,25 @@ pub(super) fn vertex_shader(layout: Layout, outputs: Vec<SigElement>) -> HostSha
         let cols = e.cols;
         let float = e.comp == 9;
         let position = e.kind == 3;
-        let comp_off = layout.component(&s.outputs[id], 0);
-        let offset = s.m.i32(comp_off);
-        // A signature element's components occupy consecutive dwords.
-        let address = s.m.bin(emit_valid, Bin::Add, at, offset);
-        let align = if cols == 4 && comp_off.is_multiple_of(16) {
-            16
-        } else if cols == 2 && comp_off.is_multiple_of(8) {
-            8
-        } else {
-            4
+        let row = s.outputs[id].row.expect("packed mesh output") as usize;
+        let first_sub_col = layout.sub_col(&s.outputs[id], 0);
+        let v_at = match row_at[row] {
+            Some(v) => v,
+            None => {
+                let v = layout.row_vertex_at(&mut s, emit_valid, base, index, row);
+                row_at[row] = Some(v);
+                v
+            }
         };
+        let byte_off = u32::from(first_sub_col) * 4;
+        // A signature element's components occupy consecutive dwords within its packed row.
+        let address = if byte_off == 0 {
+            v_at
+        } else {
+            let offset = s.m.i32(byte_off);
+            s.m.bin(emit_valid, Bin::Add, v_at, offset)
+        };
+        let align = layout.store_align(row, first_sub_col, usize::from(cols));
         let loaded = load_aligned(&mut s, emit_valid, address, (1 << cols) - 1, align);
         for col in 0..cols {
             let val = word(&mut s, emit_valid, loaded, col.into());

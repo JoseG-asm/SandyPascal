@@ -495,12 +495,19 @@ static WAITED: std::sync::OnceLock<std::sync::RwLock<crate::host::FastSet<u64>>>
 /// Notes the memory `wait` reads ([`WAITED`]).
 fn waited_at(wait: &ValueWait) {
     let (address, bytes) = wait.place();
-    if address == 0 {
+    note_waited_addr(address as u64, bytes);
+}
+
+/// Registers an `(address, bytes)` waited-value slot into [`WAITED`].
+/// Fast-paths via read-check so repeated cross-queue fence slots after frame 1
+/// never take the write lock.
+pub(super) fn note_waited_addr(address: u64, bytes: usize) {
+    if address == 0 || bytes == 0 || waited(address, bytes) {
         return;
     }
     let set = WAITED.get_or_init(|| std::sync::RwLock::new(crate::host::FastSet::default()));
     let mut words = set.write().unwrap_or_else(|e| e.into_inner());
-    for word in (address as u64 & !7..address as u64 + bytes as u64).step_by(8) {
+    for word in (address & !7..address + bytes as u64).step_by(8) {
         words.insert(word);
     }
     WAITED_ANY.store(true, std::sync::atomic::Ordering::Release);

@@ -26,6 +26,152 @@ fn ring_next(head: usize, len: usize) -> usize {
     if head + 1 == len { 0 } else { head + 1 }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn accumulate_spectrum_avx(
+    out_re: &mut [f32; HALF_BINS],
+    out_im: &mut [f32; HALF_BINS],
+    ring: &[Spectrum],
+    ir_partitions: &[Spectrum],
+    head: usize,
+    n: usize,
+) {
+    use core::arch::x86_64::*;
+
+    // Partition-outer (`k`), bin-inner (`b` in 16-bin = 2 x 8-wide AVX1 chunks):
+    // `out_re` + `out_im` (8 KiB total) stay 100% resident in 32 KiB L1d across all
+    // partitions, while `ring[slot]` and `ir_partitions[k]` stream linearly through
+    // the Sandy Bridge L1/L2 hardware prefetcher with zero 8 KiB stride thrashing.
+    let main_end = (HALF_BINS / 16) * 16;
+    {
+        // SAFETY: `head < n` and `b + 16 <= HALF_BINS`.
+        unsafe {
+            let x0 = ring.get_unchecked(head);
+            let h0 = ir_partitions.get_unchecked(0);
+            let mut b = 0usize;
+            while b < main_end {
+                let xr0 = _mm256_loadu_ps(x0.re.as_ptr().add(b));
+                let xi0 = _mm256_loadu_ps(x0.im.as_ptr().add(b));
+                let hr0 = _mm256_loadu_ps(h0.re.as_ptr().add(b));
+                let hi0 = _mm256_loadu_ps(h0.im.as_ptr().add(b));
+                let xr1 = _mm256_loadu_ps(x0.re.as_ptr().add(b + 8));
+                let xi1 = _mm256_loadu_ps(x0.im.as_ptr().add(b + 8));
+                let hr1 = _mm256_loadu_ps(h0.re.as_ptr().add(b + 8));
+                let hi1 = _mm256_loadu_ps(h0.im.as_ptr().add(b + 8));
+
+                _mm256_storeu_ps(
+                    out_re.as_mut_ptr().add(b),
+                    _mm256_sub_ps(_mm256_mul_ps(xr0, hr0), _mm256_mul_ps(xi0, hi0)),
+                );
+                _mm256_storeu_ps(
+                    out_im.as_mut_ptr().add(b),
+                    _mm256_add_ps(_mm256_mul_ps(xr0, hi0), _mm256_mul_ps(xi0, hr0)),
+                );
+                _mm256_storeu_ps(
+                    out_re.as_mut_ptr().add(b + 8),
+                    _mm256_sub_ps(_mm256_mul_ps(xr1, hr1), _mm256_mul_ps(xi1, hi1)),
+                );
+                _mm256_storeu_ps(
+                    out_im.as_mut_ptr().add(b + 8),
+                    _mm256_add_ps(_mm256_mul_ps(xr1, hi1), _mm256_mul_ps(xi1, hr1)),
+                );
+                b += 16;
+            }
+            for idx in main_end..HALF_BINS {
+                *out_re.get_unchecked_mut(idx) =
+                    *x0.re.get_unchecked(idx) * *h0.re.get_unchecked(idx)
+                        - *x0.im.get_unchecked(idx) * *h0.im.get_unchecked(idx);
+                *out_im.get_unchecked_mut(idx) =
+                    *x0.re.get_unchecked(idx) * *h0.im.get_unchecked(idx)
+                        + *x0.im.get_unchecked(idx) * *h0.re.get_unchecked(idx);
+            }
+        }
+    }
+    for k in 1..n {
+        // SAFETY: `ring_slot(head, n, k) < n` and `b + 16 <= HALF_BINS`.
+        unsafe {
+            let xp = ring.get_unchecked(ring_slot(head, n, k));
+            let hp = ir_partitions.get_unchecked(k);
+            let mut b = 0usize;
+            while b < main_end {
+                let ore0 = _mm256_loadu_ps(out_re.as_ptr().add(b));
+                let oim0 = _mm256_loadu_ps(out_im.as_ptr().add(b));
+                let xr0 = _mm256_loadu_ps(xp.re.as_ptr().add(b));
+                let xi0 = _mm256_loadu_ps(xp.im.as_ptr().add(b));
+                let hr0 = _mm256_loadu_ps(hp.re.as_ptr().add(b));
+                let hi0 = _mm256_loadu_ps(hp.im.as_ptr().add(b));
+
+                let ore1 = _mm256_loadu_ps(out_re.as_ptr().add(b + 8));
+                let oim1 = _mm256_loadu_ps(out_im.as_ptr().add(b + 8));
+                let xr1 = _mm256_loadu_ps(xp.re.as_ptr().add(b + 8));
+                let xi1 = _mm256_loadu_ps(xp.im.as_ptr().add(b + 8));
+                let hr1 = _mm256_loadu_ps(hp.re.as_ptr().add(b + 8));
+                let hi1 = _mm256_loadu_ps(hp.im.as_ptr().add(b + 8));
+
+                _mm256_storeu_ps(
+                    out_re.as_mut_ptr().add(b),
+                    _mm256_add_ps(ore0, _mm256_sub_ps(_mm256_mul_ps(xr0, hr0), _mm256_mul_ps(xi0, hi0))),
+                );
+                _mm256_storeu_ps(
+                    out_im.as_mut_ptr().add(b),
+                    _mm256_add_ps(oim0, _mm256_add_ps(_mm256_mul_ps(xr0, hi0), _mm256_mul_ps(xi0, hr0))),
+                );
+                _mm256_storeu_ps(
+                    out_re.as_mut_ptr().add(b + 8),
+                    _mm256_add_ps(ore1, _mm256_sub_ps(_mm256_mul_ps(xr1, hr1), _mm256_mul_ps(xi1, hi1))),
+                );
+                _mm256_storeu_ps(
+                    out_im.as_mut_ptr().add(b + 8),
+                    _mm256_add_ps(oim1, _mm256_add_ps(_mm256_mul_ps(xr1, hi1), _mm256_mul_ps(xi1, hr1))),
+                );
+                b += 16;
+            }
+            for idx in main_end..HALF_BINS {
+                *out_re.get_unchecked_mut(idx) +=
+                    *xp.re.get_unchecked(idx) * *hp.re.get_unchecked(idx)
+                        - *xp.im.get_unchecked(idx) * *hp.im.get_unchecked(idx);
+                *out_im.get_unchecked_mut(idx) +=
+                    *xp.re.get_unchecked(idx) * *hp.im.get_unchecked(idx)
+                        + *xp.im.get_unchecked(idx) * *hp.re.get_unchecked(idx);
+            }
+        }
+    }
+}
+
+fn accumulate_spectrum(
+    out_re: &mut [f32; HALF_BINS],
+    out_im: &mut [f32; HALF_BINS],
+    ring: &[Spectrum],
+    ir_partitions: &[Spectrum],
+    head: usize,
+    n: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx") {
+            // SAFETY: AVX feature verified above; slices have exact length HALF_BINS.
+            unsafe {
+                accumulate_spectrum_avx(out_re, out_im, ring, ir_partitions, head, n);
+            }
+            return;
+        }
+    }
+    let x0 = &ring[head];
+    let h0 = &ir_partitions[0];
+    for b in 0..HALF_BINS {
+        out_re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
+        out_im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
+    }
+    for k in 1..n {
+        let x_part = &ring[ring_slot(head, n, k)];
+        let ir_part = &ir_partitions[k];
+        for b in 0..HALF_BINS {
+            out_re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
+            out_im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
+        }
+    }
+}
+
 pub(super) struct ConvolutionState {
     ir_partitions: Vec<Spectrum>,
     num_partitions: usize,
@@ -91,22 +237,14 @@ impl ConvolutionState {
 
         let n = self.num_partitions;
         let head = self.ring_head;
-        {
-            let x0 = &self.ring[head];
-            let h0 = &self.ir_partitions[0];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
-                self.fft_buf.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
-            }
-        }
-        for k in 1..n {
-            let x_part = &self.ring[ring_slot(head, n, k)];
-            let ir_part = &self.ir_partitions[k];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
-                self.fft_buf.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
-            }
-        }
+        accumulate_spectrum(
+            &mut self.fft_buf.re,
+            &mut self.fft_buf.im,
+            &self.ring,
+            &self.ir_partitions,
+            head,
+            n,
+        );
         self.ring_head = ring_next(head, n);
 
         c2r_pack(&mut self.fft_buf, plan);
@@ -751,5 +889,71 @@ mod tests {
                 ref_med / scalar_med
             );
         }
+    }
+
+    #[test]
+    fn avx_accumulate_bit_exact_and_speedup_ab() {
+        let n = 48usize;
+        let head = 17usize;
+        let mut ring = vec![Spectrum::ZERO; n];
+        let mut ir = vec![Spectrum::ZERO; n];
+        for k in 0..n {
+            for b in 0..HALF_BINS {
+                ring[k].re[b] = ((k * 31 + b * 7) % 97) as f32 * 0.01 - 0.5;
+                ring[k].im[b] = ((k * 13 + b * 11) % 89) as f32 * 0.01 - 0.4;
+                ir[k].re[b] = ((k * 19 + b * 5) % 83) as f32 * 0.01 - 0.3;
+                ir[k].im[b] = ((k * 23 + b * 3) % 79) as f32 * 0.01 - 0.2;
+            }
+        }
+        let mut ref_spec = Spectrum::ZERO;
+        let mut avx_spec = Spectrum::ZERO;
+
+        let scalar_run = |out: &mut Spectrum| {
+            let x0 = &ring[head];
+            let h0 = &ir[0];
+            for b in 0..HALF_BINS {
+                out.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
+                out.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
+            }
+            for k in 1..n {
+                let xp = &ring[ring_slot(head, n, k)];
+                let hp = &ir[k];
+                for b in 0..HALF_BINS {
+                    out.re[b] += xp.re[b] * hp.re[b] - xp.im[b] * hp.im[b];
+                    out.im[b] += xp.re[b] * hp.im[b] + xp.im[b] * hp.re[b];
+                }
+            }
+        };
+
+        scalar_run(&mut ref_spec);
+        accumulate_spectrum(&mut avx_spec.re, &mut avx_spec.im, &ring, &ir, head, n);
+        for b in 0..HALF_BINS {
+            assert_eq!(ref_spec.re[b].to_bits(), avx_spec.re[b].to_bits(), "re mismatch at bin {b}");
+            assert_eq!(ref_spec.im[b].to_bits(), avx_spec.im[b].to_bits(), "im mismatch at bin {b}");
+        }
+
+        let iters = 400usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            scalar_run(std::hint::black_box(&mut ref_spec));
+        }
+        let scalar_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            accumulate_spectrum(
+                std::hint::black_box(&mut avx_spec.re),
+                std::hint::black_box(&mut avx_spec.im),
+                &ring,
+                &ir,
+                head,
+                n,
+            );
+        }
+        let avx_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!(
+            "DSP_AB (48 partitions): scalar={scalar_us:.2} us/call, avx_k_outer={avx_us:.2} us/call, speedup={:.2}x",
+            scalar_us / avx_us
+        );
     }
 }

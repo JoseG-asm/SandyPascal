@@ -440,7 +440,7 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[c("20", 20.0), c("24", 24.0), c("25", 25.0), c("28", 28.0), c("30", 30.0), c("40", 40.0), c("60", 60.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -753,8 +753,8 @@ pub const SETTINGS: &[Setting] = &[
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     Setting {
         key: "shadow_rendering", page: Page::Picture, label: "Shadow rendering",
-        about: "Draw all shadow maps, keep the two near sun cascades, or skip recognized raster shadow maps and disable supported screen-space and auxiliary shadows.",
-        target: Target::ShadowRendering, choices: &[c("all", 0.0), c("near", 1.0), c("off", 2.0)],
+        about: "All sun cascades (all), two near cascades (near), one close cascade for max FPS (close), or shadows off (off). Applies live in F10.",
+        target: Target::ShadowRendering, choices: &[c("all", 0.0), c("near", 1.0), c("close", 3.0), c("off", 2.0)],
         when: When::Now, env: None,
     },
     Setting {
@@ -804,7 +804,7 @@ pub const SETTINGS: &[Setting] = &[
     picture_field("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
     untested("hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Now),
-    untested("lod_scale", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    picture_field("lod_scale", "Object detail distance", "Distance scale of object detail (lower cuts distant draw calls live).", 0x524, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("tex_lod_scale_global", "Texture distance, all", "Texture detail distance scale, all textures.", 0x528, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("tex_lod_scale_mat_high", "Texture distance, high mat.", "Texture detail distance scale, high-detail materials.", 0x52c, Kind::F32, &[c("0.015625", 0.015625), c("0.03125", 0.03125), c("0.0625", 0.0625), c("0.125", 0.125), c("0.1875", 0.1875), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("1", 1.0)], When::Now),
     untested("tex_lod_scale_mat_med", "Texture distance, medium mat.", "Texture detail distance scale, medium-detail materials.", 0x530, Kind::F32, &[c("0.03125", 0.03125), c("0.0625", 0.0625), c("0.125", 0.125), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("2", 2.0)], When::Now),
@@ -818,7 +818,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("tex_lod_scale_slod2", "Texture distance, far 2", "Texture detail distance scale, far models, level 2.", 0x550, Kind::F32, &[c("0.5", 0.5), c("1", 1.0), c("2", 2.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("32", 32.0)], When::Now),
     untested("tex_lod_scale_slod3", "Texture distance, far 3", "Texture detail distance scale, far models, level 3.", 0x554, Kind::F32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("64", 64.0)], When::Now),
     untested("tex_lod_scale_slod4", "Texture distance, far 4", "Texture detail distance scale, far models, level 4.", 0x558, Kind::F32, &[c("2", 2.0), c("4", 4.0), c("8", 8.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("48", 48.0), c("64", 64.0), c("128", 128.0)], When::Now),
-    untested("small_cull_threshold", "Small object cull size", "Size under which small objects are not drawn.", 0x55c, Kind::F32, &[c("0", 0.0), c("0.5", 0.5), c("1", 1.0), c("2", 2.0), c("4", 4.0)], When::Now),
+    picture_field("small_cull_threshold", "Small object cull size", "Size under which small objects are not drawn (higher cuts distant tiny draw calls live).", 0x55c, Kind::F32, &[c("0", 0.0), c("0.5", 0.5), c("1", 1.0), c("2", 2.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("12", 12.0), c("16", 16.0)], When::Now),
     untested("max_tex_upgrades_per_frame", "Texture upgrades a frame", "Texture detail upgrades the streamer makes a frame at most.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
     untested("texture_streaming_quality", "Texture streaming quality", "Quality of texture streaming.", 0x564, Kind::I32, QUALITY, When::Now),
     untested("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now),

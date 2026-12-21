@@ -85,7 +85,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
-    D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE,
+    D3D12_TILE_MAPPING_FLAG_NO_HAZARD, D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE,
     D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::core::Interface;
@@ -454,6 +454,11 @@ pub(crate) fn send(host: &crate::host::Host) {
     if mappings.is_empty() {
         return;
     }
+    let map_flags = if crate::sparse::no_hazard_on() {
+        D3D12_TILE_MAPPING_FLAG_NO_HAZARD
+    } else {
+        D3D12_TILE_MAPPING_FLAG_NONE
+    };
     host.tiles_send(false, |queue| {
         for m in &mappings {
             let first = [D3D12_TILED_RESOURCE_COORDINATE::default()];
@@ -463,7 +468,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             // SAFETY: our queue, a live reserved resource and heap; one
             // region of every tile of the resource, from its first, in the
             // resource's tile order; ranges as many as their arrays, inside
-            // the heap (laid out so).
+            // the heap (laid out so). New mappings: nothing sent before reaches them.
             unsafe {
                 queue.UpdateTileMappings(
                     &m.resource,
@@ -475,7 +480,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                     None,
                     Some(starts.as_ptr()),
                     Some(counts.as_ptr()),
-                    D3D12_TILE_MAPPING_FLAG_NONE,
+                    map_flags,
                 );
             }
         }

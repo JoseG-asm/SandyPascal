@@ -349,8 +349,9 @@ extern "C" int sandy_prepare(uint8_t* base, uint32_t size) noexcept {
             mapping.count_stubs = counts.stubs;
             const bool restored = code.restore();
             ready = restored && FlushInstructionCache(GetCurrentProcess(), base, size);
-            std::fprintf(stderr, "guest ISA: %zu in-place, %zu BMI, %zu AVX2 (%zu 4B), %zu FMA3, %zu F16C, %zu CNT4B; %zu TZCNT, %zu LZCNT\n",
+            std::fprintf(stderr, "guest ISA: %zu in-place, %zu BMI, %zu AVX2 (%zu 4B), %zu FMA3 (%zu zero-spill, %zu fused/%zu zsp), %zu F16C, %zu CNT4B; %zu TZCNT, %zu LZCNT\n",
                 isa.inplace_sites, isa.bmi_stubs, isa.avx2_stubs, isa.avx2_fused_4b, isa.fma3_stubs,
+                isa.fma3_zero_spill, isa.fma3_leaf_funcs, isa.fma3_runs_zero_spill,
                 isa.f16c_stubs, isa.cnt_fused_4b, counts.tzcnt_sites, counts.lzcnt_sites);
         } catch (...) {
             ready = false;

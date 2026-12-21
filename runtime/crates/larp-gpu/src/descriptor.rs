@@ -1954,11 +1954,15 @@ fn event_record(handle: u64, view: View) {
     // A persistent table's lock, if this is one's slot in a rewrite, before
     // the host heap's lock below, not under it.
     crate::tablefill::will_write(handle, 1);
-    apart_from_makings(handle, || {
+    let in_shader_heap = apart_from_makings(handle, || {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
         write_words_in_table(handle, i, generation, Some(carried));
     });
-    crate::texevents::slot_written(handle);
+    // Visibility is fixed at heap creation. A CPU record copied into a
+    // shader heap is mirrored by the copy at its destination.
+    if in_shader_heap {
+        crate::texevents::slot_written(handle);
+    }
 }
 
 /// Runs `f`, a write at `handle`, while no making of the slot's host slot
@@ -1967,24 +1971,22 @@ fn event_record(handle: u64, view: View) {
 /// lock its making replays the slots written by then under ([`Heap::host`]).
 /// `f` may take the texture registry's lock (after those, as every making
 /// does) and no lock of this module's.
-fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
+/// Returns whether the slot belongs to a shader-visible heap, including
+/// one still waiting for its first bind.
+fn apart_from_makings(handle: u64, f: impl FnOnce()) -> bool {
     let Some((heap, index)) = shader_slot(handle) else {
-        return f();
+        f();
+        return false;
     };
-    if let Some(host) = heap.host.get() {
-        return match host {
-            Some(host) => host.apart(index, f),
-            None => f(),
-        };
-    }
-    let pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = heap.host.get().is_none().then(|| heap.pending.lock().unwrap_or_else(|e| e.into_inner()));
     match heap.host.get() {
         Some(Some(host)) => {
             drop(pending);
-            host.apart(index, f)
+            host.apart(index, f);
         }
         _ => f(),
     }
+    true
 }
 
 pub(crate) extern "system" fn create_placed_uav(

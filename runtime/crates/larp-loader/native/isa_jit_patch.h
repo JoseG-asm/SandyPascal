@@ -98,6 +98,9 @@ struct Stats {
     std::size_t avx2_stubs = 0;
     std::size_t avx2_fused_4b = 0;
     std::size_t fma3_stubs = 0;
+    std::size_t fma3_zero_spill = 0;
+    std::size_t fma3_leaf_funcs = 0;
+    std::size_t fma3_runs_zero_spill = 0;
     std::size_t f16c_stubs = 0;
     std::size_t cnt_fused_4b = 0;
     uint8_t* stubs = nullptr;
@@ -752,6 +755,214 @@ inline bool emit_avx1_load_mem(std::vector<uint8_t>& o, const avx2_emulation::De
     return emit_mem_modrm(o, dst_vec & 7, d.base, d.index, d.scale, d.disp, stack_adj, orig_next_va, stub_base_va);
 }
 
+// Emits a VEX.0F AVX1 floating-point ALU op with a direct memory operand (e.g. vmul*/vadd*/vsub*/vaddsub*).
+// VEX-encoded AVX1 arithmetic instructions allow unaligned memory operands.
+inline bool emit_avx1_alu_mem(std::vector<uint8_t>& o, uint8_t vl, uint8_t pp, uint8_t op, uint8_t dst_vec,
+                              uint8_t src1_vec, const avx2_emulation::Decoded& d, int32_t stack_adj,
+                              uint64_t orig_next_va, uint64_t stub_base_va) {
+    const uint8_t idx_r = d.index >= 0 ? uint8_t(d.index) : 0u;
+    const uint8_t base_r = d.base >= 0 ? uint8_t(d.base) : 0u;
+    emit_vex3(o, 1, dst_vec, idx_r, base_r, 0, src1_vec, vl, pp, op);
+    return emit_mem_modrm(o, dst_vec & 7, d.base, d.index, d.scale, d.disp, stack_adj, orig_next_va, stub_base_va);
+}
+
+// Returns true if an FMA3 instruction can be emitted directly into `d.reg` with
+// ZERO scratch YMM register and ZERO stack frame (no lea rsp / vmovdqu spill).
+//   - 132 (A=reg, B=rm/mem, C=vvvv): requires reg != vvvv; scalar allows fmadd/fmsub only
+//     (scalar fnmadd would need vsubss dst, vvvv, dst which copies upper lanes from vvvv).
+//   - 213 (A=vvvv, B=reg, C=rm/mem): uses commutative `vmul* reg, reg, vvvv` (preserves
+//     scalar upper lanes [127:32] of reg!), then combines with rm/mem; requires
+//     (!mem && reg != rm) or (mem && !fnmadd); scalar allows fmadd/fmsub only.
+//   - 231 (C=reg): overwriting reg with A*B would destroy C -> never zero-spill.
+inline bool can_fma_zero_spill(const avx2_emulation::Decoded& d) {
+    if (d.cat != avx2_emulation::Category::fma3) return false;
+    const uint8_t lo_nib = d.op & 0x0Fu;
+    const uint8_t hi_nib = d.op & 0xF0u;
+    if (lo_nib == 7 || lo_nib < 6) return false;
+    if (lo_nib == 0x0Eu || lo_nib == 0x0Fu) return false;  // fnmsub needs sign negation
+    const bool is_f64 = d.vex_w != 0;
+    if (!is_f64 && exact_fma_enabled()) return false;
+    const bool scalar = (lo_nib >= 8) && ((lo_nib & 1u) != 0);
+    if (scalar && lo_nib != 0x09u && lo_nib != 0x0Bu) return false;  // scalar fnmadd(0x0D) needs t0 for upper lanes
+    if (hi_nib == 0x90u) {
+        return d.reg != d.vvvv;
+    }
+    if (hi_nib == 0xA0u) {
+        if (d.mem) return lo_nib != 0x0Cu;  // packed fnmadd213-mem needs mem - prod
+        return d.reg != d.rm;
+    }
+    return false;
+}
+
+inline bool emit_fma_zero_spill_ops(std::vector<uint8_t>& o, const avx2_emulation::Decoded& d, int32_t stack_adj,
+                                    uint64_t orig_next_va, uint64_t stub_base_va) {
+    const uint8_t lo_nib = d.op & 0x0Fu;
+    const uint8_t hi_nib = d.op & 0xF0u;
+    const bool scalar = (lo_nib >= 8) && ((lo_nib & 1u) != 0);
+    const bool is_f64 = d.vex_w != 0;
+    const uint8_t vl = scalar ? 0u : d.vex_l;
+    const uint8_t pp_op = is_f64 ? (scalar ? 3u : 1u) : (scalar ? 2u : 0u);
+    const uint8_t pp_addsub = is_f64 ? 1u : 3u;
+
+    if (hi_nib == 0x90u) {
+        // 132: d.reg = d.reg * rm/mem, then combine with d.vvvv (d.reg != d.vvvv).
+        if (d.mem) {
+            if (!emit_avx1_alu_mem(o, vl, pp_op, 0x59, d.reg, d.reg, d, stack_adj, orig_next_va, stub_base_va))
+                return false;
+        } else {
+            emit_vex_rr(o, 1, 0, vl, pp_op, 0x59, d.reg, d.reg, d.rm);
+        }
+        if (lo_nib == 8 || lo_nib == 9) {
+            emit_vex_rr(o, 1, 0, vl, pp_op, 0x58, d.reg, d.reg, d.vvvv);
+        } else if (lo_nib == 0x0A || lo_nib == 0x0B) {
+            emit_vex_rr(o, 1, 0, vl, pp_op, 0x5C, d.reg, d.reg, d.vvvv);
+        } else if (lo_nib == 0x0C) {
+            emit_vex_rr(o, 1, 0, vl, pp_op, 0x5C, d.reg, d.vvvv, d.reg);
+        } else if (lo_nib == 6) {
+            emit_vex_rr(o, 1, 0, vl, pp_addsub, 0xD0, d.reg, d.reg, d.vvvv);
+        } else {
+            return false;
+        }
+        return true;
+    }
+    if (hi_nib == 0xA0u) {
+        // 213: d.reg = d.reg * d.vvvv (d.reg as src1 preserves scalar [127:32]!), then combine with rm/mem.
+        emit_vex_rr(o, 1, 0, vl, pp_op, 0x59, d.reg, d.reg, d.vvvv);
+        if (d.mem) {
+            const uint8_t comb_op = (lo_nib == 8 || lo_nib == 9) ? 0x58u : (lo_nib == 6) ? 0xD0u : 0x5Cu;
+            const uint8_t comb_pp = (lo_nib == 6) ? pp_addsub : pp_op;
+            return emit_avx1_alu_mem(o, vl, comb_pp, comb_op, d.reg, d.reg, d, stack_adj, orig_next_va, stub_base_va);
+        }
+        if (lo_nib == 8 || lo_nib == 9) {
+            emit_vex_rr(o, 1, 0, vl, pp_op, 0x58, d.reg, d.reg, d.rm);
+        } else if (lo_nib == 0x0A || lo_nib == 0x0B) {
+            emit_vex_rr(o, 1, 0, vl, pp_op, 0x5C, d.reg, d.reg, d.rm);
+        } else if (lo_nib == 0x0C) {
+            emit_vex_rr(o, 1, 0, vl, pp_op, 0x5C, d.reg, d.rm, d.reg);
+        } else if (lo_nib == 6) {
+            emit_vex_rr(o, 1, 0, vl, pp_addsub, 0xD0, d.reg, d.reg, d.rm);
+        } else {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Emits a 1-scratch fast AVX1 FMA3 sequence assuming `t0` is already saved/available and `stack_adj` is active.
+inline bool can_fma_fast_1scratch(const avx2_emulation::Decoded& d) {
+    if (d.cat != avx2_emulation::Category::fma3) return false;
+    const uint8_t lo_nib = d.op & 0x0Fu;
+    const uint8_t hi_nib = d.op & 0xF0u;
+    if (lo_nib == 7 || lo_nib < 6) return false;
+    const bool is_f64 = d.vex_w != 0;
+    if (!is_f64 && exact_fma_enabled()) return false;
+    const bool is_fnmsub = (lo_nib == 0x0E || lo_nib == 0x0F);
+    if (is_fnmsub) return false;
+    if (d.mem) {
+        const bool direct_mem_mul = (hi_nib == 0x90u || hi_nib == 0xB0u);
+        const bool direct_mem_comb = (hi_nib == 0xA0u) && (lo_nib != 0x0Cu && lo_nib != 0x0Du);
+        if (!direct_mem_mul && !direct_mem_comb) return false;
+    }
+    return true;
+}
+
+inline bool emit_fma_fast_1scratch_ops(std::vector<uint8_t>& o, const avx2_emulation::Decoded& d, uint8_t t0,
+                                       int32_t stack_adj, uint64_t orig_next_va, uint64_t stub_base_va) {
+    const uint8_t lo_nib = d.op & 0x0Fu;
+    const uint8_t hi_nib = d.op & 0xF0u;
+    const bool scalar = (lo_nib >= 8) && ((lo_nib & 1u) != 0);
+    const bool is_f64 = d.vex_w != 0;
+    const uint8_t vl = scalar ? 0u : d.vex_l;
+    const uint8_t pp_op = is_f64 ? (scalar ? 3u : 1u) : (scalar ? 2u : 0u);
+    const uint8_t pp_addsub = is_f64 ? 1u : 3u;
+    const uint8_t pp_movs = is_f64 ? 3u : 2u;
+
+    const bool direct_mem_mul = d.mem && (hi_nib == 0x90u || hi_nib == 0xB0u);
+    const bool direct_mem_comb = d.mem && (hi_nib == 0xA0u) && (lo_nib != 0x0Cu && lo_nib != 0x0Du);
+    const uint8_t a_reg = (hi_nib == 0x90u) ? d.reg : d.vvvv;
+    const uint8_t b_reg = (hi_nib == 0xA0u) ? d.reg : d.rm;
+    const uint8_t c_reg = (hi_nib == 0x90u) ? d.vvvv : (hi_nib == 0xA0u) ? d.rm : d.reg;
+
+    if (direct_mem_mul) {
+        if (!emit_avx1_alu_mem(o, vl, pp_op, 0x59, t0, a_reg, d, stack_adj, orig_next_va, stub_base_va)) return false;
+    } else {
+        emit_vex_rr(o, 1, 0, vl, pp_op, 0x59, t0, a_reg, b_reg);
+    }
+
+    const uint8_t comb_dst = scalar ? t0 : d.reg;
+    if (direct_mem_comb) {
+        const uint8_t comb_op = (lo_nib == 8 || lo_nib == 9) ? 0x58u : (lo_nib == 6) ? 0xD0u : 0x5Cu;
+        const uint8_t comb_pp = (lo_nib == 6) ? pp_addsub : pp_op;
+        if (!emit_avx1_alu_mem(o, vl, comb_pp, comb_op, comb_dst, t0, d, stack_adj, orig_next_va, stub_base_va))
+            return false;
+    } else if (lo_nib == 8 || lo_nib == 9) {
+        emit_vex_rr(o, 1, 0, vl, pp_op, 0x58, comb_dst, t0, c_reg);
+    } else if (lo_nib == 0x0A || lo_nib == 0x0B) {
+        emit_vex_rr(o, 1, 0, vl, pp_op, 0x5C, comb_dst, t0, c_reg);
+    } else if (lo_nib == 0x0C || lo_nib == 0x0D) {
+        emit_vex_rr(o, 1, 0, vl, pp_op, 0x5C, comb_dst, c_reg, t0);
+    } else if (lo_nib == 6) {
+        emit_vex_rr(o, 1, 0, vl, pp_addsub, 0xD0, comb_dst, t0, c_reg);
+    } else {
+        return false;
+    }
+
+    if (scalar) {
+        emit_vex_rr(o, 1, 0, 0, pp_movs, 0x10, d.reg, d.reg, t0);
+    }
+    return true;
+}
+
+// Validates a native VEX AVX1 instruction for whole-leaf FMA3 coalescing (no RSP base, no vzeroall/vzeroupper)
+// and records every YMM register it may read or write in `used_ymm`.
+inline bool scan_native_vex_leaf(const uint8_t* p, std::size_t len, uint32_t& used_ymm) {
+    if (len < 4) return false;
+    uint8_t vmap = 1, reg = 0, vvvv = 0, op = 0, modrm = 0;
+    bool b_ext = false;
+    std::size_t modrm_off = 0;
+    if (p[0] == 0xC5) {
+        const uint8_t b1 = p[1];
+        op = p[2];
+        modrm = p[3];
+        modrm_off = 3;
+        reg = uint8_t(((b1 & 0x80u) ? 0u : 8u) | ((modrm >> 3) & 7u));
+        vvvv = uint8_t(((~b1) >> 3) & 0xFu);
+    } else if (p[0] == 0xC4 && len >= 5) {
+        const uint8_t b1 = p[1];
+        const uint8_t b2 = p[2];
+        vmap = b1 & 0x1Fu;
+        if (vmap < 1 || vmap > 3) return false;
+        op = p[3];
+        modrm = p[4];
+        modrm_off = 4;
+        const bool r_ext = (b1 & 0x80u) == 0;
+        b_ext = (b1 & 0x20u) == 0;
+        reg = uint8_t((r_ext ? 8u : 0u) | ((modrm >> 3) & 7u));
+        vvvv = uint8_t(((~b2) >> 3) & 0xFu);
+    } else {
+        return false;
+    }
+    if (vmap == 1 && op == 0x77) return false;  // vzeroupper / vzeroall
+    if (vmap == 2 && (op >= 0x90 && op <= 0x93)) return false;  // vgather*
+    used_ymm |= (1u << reg) | (1u << vvvv);
+    const uint8_t mod = modrm >> 6;
+    const uint8_t rm_low = modrm & 7u;
+    if (mod == 3) {
+        const uint8_t rm = uint8_t((b_ext ? 8u : 0u) | rm_low);
+        used_ymm |= (1u << rm);
+    } else if (rm_low == 4) {
+        if (modrm_off + 1 >= len) return false;
+        const uint8_t sib = p[modrm_off + 1];
+        const uint8_t base = uint8_t((b_ext ? 8u : 0u) | (sib & 7u));
+        if (base == 4) return false;  // uses RSP
+    }
+    if (vmap == 3 && (op == 0x4A || op == 0x4B || op == 0x4C)) {
+        used_ymm |= (1u << ((p[len - 1] >> 4) & 0xFu));
+    }
+    return true;
+}
+
 // Returns true if `site[0..d.length)` can be rewritten in place into an exact same-length native AVX1 instruction.
 // If `apply_change` is true, mutates `site` in place.
 inline bool try_avx2_inplace(uint8_t* site, const avx2_emulation::Decoded& d, const avx2_emulation::Host& host,
@@ -810,22 +1021,94 @@ inline bool try_avx2_inplace(uint8_t* site, const avx2_emulation::Decoded& d, co
     return false;
 }
 
+// Returns true if an AVX2 instruction can be emitted with ZERO scratch YMMs and ZERO stack
+// adjustment inside an `fma_run` / `fma_leaf` (either via exact in-place AVX1 rewrite or a
+// register-only broadcast / self-compare). Rejects RSP-relative memory operands for safety.
+inline bool can_avx2_zero_scratch(const uint8_t* p, const avx2_emulation::Decoded& d,
+                                  const avx2_emulation::Host& host, bool& is_inplace) {
+    is_inplace = false;
+    if (d.cat != avx2_emulation::Category::avx2 || host.avx2 || d.addr32 || d.seg != 0) return false;
+    if (d.mem && d.base == 4) return false;
+    if (try_avx2_inplace(const_cast<uint8_t*>(p), d, host, false)) {
+        is_inplace = true;
+        return true;
+    }
+    if (d.vmap == 2 && !d.mem && (d.op == 0x18 || d.op == 0x58 || d.op == 0x19 || d.op == 0x59 || d.op == 0x79))
+        return true;
+    if (d.vmap == 2 && d.mem && d.op == 0x59 && d.vex_l == 0) return true;
+    if (!d.mem && d.vex_l == 1 && d.vvvv == d.rm &&
+        ((d.vmap == 1 && d.pp == 1 && (d.op == 0x74 || d.op == 0x75 || d.op == 0x76)) ||
+         (d.vmap == 2 && d.pp == 1 && d.op == 0x29)))
+        return true;
+    return false;
+}
+// or exact +/-0. Falls back to exact scalar `f32_to_f16` on any subnormal/Inf/NaN/overflow lane.
+inline bool f32x4_to_f16x4_rne_sse2(const uint32_t* src_u32, uint16_t* dst_u16) noexcept {
+    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_u32));
+    const __m128i abs_v = _mm_and_si128(v, _mm_set1_epi32(0x7FFFFFFF));
+    const __m128i raw_exp = _mm_srli_epi32(abs_v, 23);
+    // Check if every lane is either normal-f16 (113 <= exp <= 142) or exact +/-0 (abs_v == 0).
+    const __m128i ge113 = _mm_cmpgt_epi32(raw_exp, _mm_set1_epi32(112));
+    const __m128i le142 = _mm_cmpgt_epi32(_mm_set1_epi32(143), raw_exp);
+    const __m128i is_norm = _mm_and_si128(ge113, le142);
+    const __m128i is_zero = _mm_cmpeq_epi32(abs_v, _mm_setzero_si128());
+    const __m128i ok = _mm_or_si128(is_norm, is_zero);
+    if (_mm_movemask_epi8(ok) != 0xFFFF) return false;
+
+    const __m128i sign = _mm_and_si128(_mm_srli_epi32(v, 16), _mm_set1_epi32(0x8000));
+    const __m128i exp_h = _mm_slli_epi32(_mm_sub_epi32(raw_exp, _mm_set1_epi32(112)), 10);
+    const __m128i mant_h = _mm_and_si128(_mm_srli_epi32(v, 13), _mm_set1_epi32(0x3FF));
+    const __m128i h_norm0 = _mm_or_si128(_mm_or_si128(sign, exp_h), mant_h);
+    const __m128i rem = _mm_and_si128(v, _mm_set1_epi32(0x1FFF));
+    const __m128i gt_half = _mm_cmpgt_epi32(rem, _mm_set1_epi32(0x1000));
+    const __m128i eq_half = _mm_cmpeq_epi32(rem, _mm_set1_epi32(0x1000));
+    const __m128i odd = _mm_cmpeq_epi32(_mm_and_si128(h_norm0, _mm_set1_epi32(1)), _mm_set1_epi32(1));
+    const __m128i round_up = _mm_and_si128(_mm_or_si128(gt_half, _mm_and_si128(eq_half, odd)), _mm_set1_epi32(1));
+    const __m128i h_norm = _mm_add_epi32(h_norm0, round_up);
+    // Select `sign` for exact +/-0 lanes, `h_norm` for normal lanes.
+    const __m128i res32 = _mm_or_si128(_mm_and_si128(is_zero, sign), _mm_andnot_si128(is_zero, h_norm));
+    // Pack 4x low-16 bits into 64 bits (signed saturation safe if we sign-extend or shift? Better: shuffle bytes!).
+    const __m128i shuf = _mm_shufflelo_epi16(res32, _MM_SHUFFLE(3, 1, 2, 0));
+    const __m128i shuf_hi = _mm_shufflehi_epi16(shuf, _MM_SHUFFLE(3, 1, 2, 0));
+    const uint32_t lo32 = uint32_t(_mm_cvtsi128_si32(shuf_hi));
+    const uint32_t hi32 = uint32_t(_mm_cvtsi128_si32(_mm_srli_si128(shuf_hi, 8)));
+    std::memcpy(dst_u16, &lo32, 4);
+    std::memcpy(dst_u16 + 2, &hi32, 4);
+    return true;
+}
+
 inline void __stdcall f16c_cvt_helper(uint8_t* buf32, uint32_t meta) noexcept {
     const bool ps2ph = (meta & 1u) != 0;
     const int lanes = (meta & 2u) ? 8 : 4;
     const uint8_t imm = uint8_t((meta >> 8) & 0xFFu);
     if (ps2ph) {
-        float src[8]{};
-        std::memcpy(src, buf32, sizeof(src));
+        uint32_t src_u32[8]{};
+        std::memcpy(src_u32, buf32, sizeof(src_u32));
         const unsigned rc = (imm & 4u) ? ((_mm_getcsr() >> 13) & 3u) : (imm & 3u);
         uint16_t dst[8]{};
-        for (int k = 0; k < lanes; ++k) dst[k] = avx2_emulation::f32_to_f16(src[k], rc);
+        if ((rc & 3u) == 0u) {
+            if (!f32x4_to_f16x4_rne_sse2(src_u32, dst)) {
+                float f[4];
+                std::memcpy(f, src_u32, 16);
+                for (int k = 0; k < 4; ++k) dst[k] = avx2_emulation::f32_to_f16(f[k], 0);
+            }
+            if (lanes == 8 && !f32x4_to_f16x4_rne_sse2(src_u32 + 4, dst + 4)) {
+                float f[4];
+                std::memcpy(f, src_u32 + 4, 16);
+                for (int k = 0; k < 4; ++k) dst[4 + k] = avx2_emulation::f32_to_f16(f[k], 0);
+            }
+        } else {
+            float src[8];
+            std::memcpy(src, src_u32, sizeof(src));
+            for (int k = 0; k < lanes; ++k) dst[k] = avx2_emulation::f32_to_f16(src[k], rc);
+        }
         std::memcpy(buf32, dst, 16);
     } else {
         uint16_t src[8]{};
         std::memcpy(src, buf32, 16);
-        float dst[8]{};
-        for (int k = 0; k < lanes; ++k) dst[k] = avx2_emulation::f16_to_f32(src[k]);
+        const uint32_t* lut = avx2_emulation::f16_to_f32_lut();
+        uint32_t dst[8]{};
+        for (int k = 0; k < lanes; ++k) dst[k] = lut[src[k]];
         std::memcpy(buf32, dst, sizeof(dst));
     }
 }
@@ -978,16 +1261,28 @@ inline bool emit_avx2_fma_body(std::vector<uint8_t>& o, const avx2_emulation::De
         const uint8_t vl = scalar ? 0u : d.vex_l;
 
         // Fast native AVX1 FMA3 path (default; SANDY_EXACT_FMA=1 / LARP_EXACT_FMA=1 forces f64 widening):
-        // Uses native single-precision vmulps/vaddps (or f64 vmulsd/pd) with only 1 scratch YMM
-        // for reg-reg fmadd/fmsub/fnmadd/fmaddsub (32B stack instead of 128B) and 2 for mem/fnmsub.
-        // Cuts Sandy Bridge FMA3 stub latency from ~50-75 cycles down to ~9-12 cycles and shrinks
-        // stub code size by ~4x for L1 I-cache efficiency across 200k+ FMA3 sites.
+        // 1. Zero-spill direct-to-dst path for 132/213 (2 AVX1 ALU ops, 0 stack ops, 0 scratch YMMs).
+        // 2. 1-scratch direct-memory AVX1 path for 231 & aliased 132/213 (32B stack instead of 64B).
         if (is_f64 || !exact_fma_enabled()) {
+            if (can_fma_zero_spill(d)) {
+                return emit_fma_zero_spill_ops(o, d, 0, orig_next_va, stub_base_va);
+            }
+            const uint8_t t0 = pick_scratch_ymm(used_ymm);
+            if (t0 == 0xFF) return false;
+
+            if (can_fma_fast_1scratch(d)) {
+                emit_lea_rsp(o, -32);
+                emit_vmovdqu_rsp(o, true, t0, 0);
+                if (!emit_fma_fast_1scratch_ops(o, d, t0, 32, orig_next_va, stub_base_va)) return false;
+                emit_vmovdqu_rsp(o, false, t0, 0);
+                emit_lea_rsp(o, 32);
+                return true;
+            }
+
             const bool is_fnmsub = (lo_nib == 0x0E || lo_nib == 0x0F);
             const bool need_t1 = d.mem || is_fnmsub;
-            const uint8_t t0 = pick_scratch_ymm(used_ymm);
             const uint8_t t1 = need_t1 ? pick_scratch_ymm(used_ymm | (1u << t0)) : 0xFF;
-            if (t0 == 0xFF || (need_t1 && t1 == 0xFF)) return false;
+            if (need_t1 && t1 == 0xFF) return false;
 
             const int32_t frame = need_t1 ? 64 : 32;
             emit_lea_rsp(o, -frame);
@@ -1306,7 +1601,48 @@ inline bool emit_avx2_fma_body(std::vector<uint8_t>& o, const avx2_emulation::De
         return true;
     }
 
-    // Leave rare memory vpermps/vpermd, vpmaskmov (0x8C/0x8E), vpblendvb (0x4C)
+    // Fast 0-scratch self-compare all-ones (`vpcmpeqb/w/d/q ymmR, ymmR, ymmR` -> all 256 bits = 1):
+    // 2 native AVX1 instructions, zero stack, zero scratch YMMs!
+    if (!d.mem && d.vex_l == 1 && d.vvvv == d.rm &&
+        ((d.vmap == 1 && d.pp == 1 && (d.op == 0x74 || d.op == 0x75 || d.op == 0x76)) ||
+         (d.vmap == 2 && d.pp == 1 && d.op == 0x29))) {
+        emit_vex_rr(o, 1, 0, 0, 1, 0x76, d.reg, d.reg, d.reg);  // vpcmpeqd xmm(d.reg), xmm(d.reg), xmm(d.reg)
+        emit_vinsertf128_hi(o, d.reg, d.reg, d.reg);           // ymm(d.reg) = all 1s
+        return true;
+    }
+
+    // 256-bit vpblendvb (VEX.256.66.0F3A.W0 4C /r /is4): split into two native AVX1 128-bit vpblendvb.
+    if (d.vmap == 3 && d.op == 0x4C && d.vex_w == 0 && d.vex_l == 1) {
+        const uint8_t mask_reg = (d.imm >> 4) & 0xFu;
+        const uint8_t t2 = pick_scratch_ymm(used_ymm | (1u << t0) | (1u << t1));
+        if (t2 == 0xFF) return false;
+        emit_lea_rsp(o, -96);
+        emit_vmovdqu_rsp(o, true, t0, 0);
+        emit_vmovdqu_rsp(o, true, t1, 32);
+        emit_vmovdqu_rsp(o, true, t2, 64);
+        if (d.mem) {
+            if (!emit_avx1_load_mem(o, d, t1, 96, orig_next_va, stub_base_va)) return false;
+        }
+        emit_vextractf128_hi(o, t0, d.vvvv);
+        emit_vextractf128_hi(o, t2, mask_reg);
+        if (d.mem) {
+            emit_vex_rri(o, 3, 0, 0, 1, 0x4C, d.reg, d.vvvv, t1, uint8_t(mask_reg << 4));
+            emit_vextractf128_hi(o, t1, t1);
+            emit_vex_rri(o, 3, 0, 0, 1, 0x4C, t0, t0, t1, uint8_t(t2 << 4));
+        } else {
+            emit_vextractf128_hi(o, t1, d.rm);
+            emit_vex_rri(o, 3, 0, 0, 1, 0x4C, t0, t0, t1, uint8_t(t2 << 4));
+            emit_vex_rri(o, 3, 0, 0, 1, 0x4C, d.reg, d.vvvv, d.rm, uint8_t(mask_reg << 4));
+        }
+        emit_vinsertf128_hi(o, d.reg, d.reg, t0);
+        emit_vmovdqu_rsp(o, false, t2, 64);
+        emit_vmovdqu_rsp(o, false, t1, 32);
+        emit_vmovdqu_rsp(o, false, t0, 0);
+        emit_lea_rsp(o, 96);
+        return true;
+    }
+
+    // Leave rare memory vpermps/vpermd and non-inplace vpmaskmov (0x8C/0x8E)
     // to #UD emulation / in-place rewrite.
     if (d.vmap == 2 && (d.op == 0x16 || d.op == 0x36 || d.op == 0x8C || d.op == 0x8E))
         return false;
@@ -1758,7 +2094,7 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
         }
     }
 
-    enum class SiteKind : uint8_t { bmi, bmi_fused_4b, avx2, fma3, f16c, fused_4b, lzcnt_xor, cnt_fused_4b, native_prefix };
+    enum class SiteKind : uint8_t { bmi, bmi_fused_4b, avx2, fma3, fma_leaf, fma_run, f16c, fused_4b, lzcnt_xor, cnt_fused_4b, native_prefix, jcc_prefix };
     struct TailOp {
         uint8_t kind = 0;  // 1=avx2/fma/f16c, 2=cnt4b, 3=bmi
         uint32_t rva = 0;
@@ -1775,6 +2111,9 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
         uint32_t target_rva = 0;
         bool has_target = false;
         std::vector<TailOp> tails{};
+        uint16_t leaf_len = 0;
+        uint8_t leaf_t0 = 0xFF;
+        uint8_t leaf_fma_cnt = 0;
     };
     std::vector<PendingStub> pending;
 
@@ -1850,11 +2189,97 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
         }
         if (pos != len || insns.empty()) return;
 
+        // Whole-leaf FMA3 coalescing: straight-line VEX AVX1 + zero-scratch AVX2 + fast-FMA3 leaf functions
+        // ending in `ret` (0xC3) with >=2 FMA3 sites and zero internal jump targets compile into ONE stub
+        // with ZERO YMM spills when every FMA3 is zero-spill (else a single scratch YMM save/restore).
+        if (!avx_host.fma && len >= 5 && len <= 512 && insns.size() >= 3 && insns.back().ilen == 1 &&
+            block[insns.back().pos] == 0xC3) {
+            bool leaf_ok = true;
+            bool leaf_need_scratch = false;
+            uint32_t used_ymm_all = 0;
+            uint32_t fma_cnt = 0;
+            for (std::size_t k = 0; k + 1 < insns.size(); ++k) {
+                const uint32_t rk = beg_rva + insns[k].pos;
+                if (k > 0 && is_marked_rva(rk)) { leaf_ok = false; break; }
+                const uint8_t* pk = base + rk;
+                const std::size_t lk = insns[k].ilen;
+                if (insns[k].tz_lz != 0 || detail::is_control_flow(pk, lk)) { leaf_ok = false; break; }
+                const auto adk = avx2_emulation::decode(pk, lk);
+                bool avx2_inp = false;
+                if (adk.cat == avx2_emulation::Category::fma3) {
+                    if (!detail::can_fma_fast_1scratch(adk) || (adk.mem && adk.base == 4)) {
+                        leaf_ok = false;
+                        break;
+                    }
+                    if (!detail::can_fma_zero_spill(adk)) leaf_need_scratch = true;
+                    used_ymm_all |= (1u << adk.reg) | (1u << adk.vvvv);
+                    if (!adk.mem) used_ymm_all |= (1u << adk.rm);
+                    ++fma_cnt;
+                } else if (detail::can_avx2_zero_scratch(pk, adk, avx_host, avx2_inp)) {
+                    used_ymm_all |= (1u << adk.reg) | (1u << adk.vvvv);
+                    if (!adk.mem) used_ymm_all |= (1u << adk.rm);
+                } else if (adk.cat == avx2_emulation::Category::none ||
+                           (adk.vmap == 2 && (adk.op == 0x18 || adk.op == 0x19) && adk.mem)) {
+                    if (bmi_emulation::decode(pk, lk).op != bmi_emulation::Op::none ||
+                        !detail::scan_native_vex_leaf(pk, lk, used_ymm_all)) {
+                        leaf_ok = false;
+                        break;
+                    }
+                } else {
+                    leaf_ok = false;
+                    break;
+                }
+            }
+            if (leaf_ok && fma_cnt >= 2 && !is_marked_rva(beg_rva + insns.back().pos)) {
+                const uint8_t lt0 = leaf_need_scratch ? detail::pick_scratch_ymm(used_ymm_all) : 0xFFu;
+                if (!leaf_need_scratch || lt0 != 0xFF) {
+                    const int32_t stk = leaf_need_scratch ? 32 : 0;
+                    std::vector<uint8_t> dry;
+                    bool dry_ok = true;
+                    if (leaf_need_scratch) {
+                        detail::emit_lea_rsp(dry, -32);
+                        detail::emit_vmovdqu_rsp(dry, true, lt0, 0);
+                    }
+                    for (std::size_t k = 0; k + 1 < insns.size(); ++k) {
+                        const uint32_t rk = beg_rva + insns[k].pos;
+                        const uint8_t* pk = base + rk;
+                        const std::size_t lk = insns[k].ilen;
+                        const auto adk = avx2_emulation::decode(pk, lk);
+                        if (adk.cat == avx2_emulation::Category::fma3) {
+                            if (detail::can_fma_zero_spill(adk)) {
+                                dry_ok = detail::emit_fma_zero_spill_ops(dry, adk, stk, img_base + rk + lk,
+                                                                         img_base + beg_rva);
+                            } else {
+                                dry_ok = detail::emit_fma_fast_1scratch_ops(dry, adk, lt0, stk, img_base + rk + lk,
+                                                                            img_base + beg_rva);
+                            }
+                        } else {
+                            dry_ok = detail::emit_second_insn(dry, pk, lk, img_base + rk, img_base + beg_rva,
+                                                              bmi_host, avx_host);
+                        }
+                        if (!dry_ok) break;
+                    }
+                    if (dry_ok) {
+                        PendingStub ps{SiteKind::fma_leaf, beg_rva, 5, 0, {}, {}};
+                        ps.leaf_len = uint16_t(len);
+                        ps.leaf_t0 = lt0;
+                        ps.leaf_fma_cnt = uint8_t(std::min<uint32_t>(fma_cnt, 255u));
+                        pending.push_back(std::move(ps));
+                        return;
+                    }
+                }
+            }
+        }
+
         const bool back_fuse = back_fuse_4b_enabled();
         bool prev_avail = false;
         bool prev_in_pending = false;
         uint32_t prev_rva = 0;
         uint8_t prev_len = 0;
+        bool prev_jcc_valid = false;
+        uint32_t prev_jcc_rva = 0;
+        uint8_t prev_jcc_op = 0;
+        uint32_t prev_jcc_tgt = 0;
 
         const auto try_back_fuse = [&](uint32_t rva_cur, uint8_t tail_kind, const bmi_emulation::Decoded& bd_cur,
                                        const avx2_emulation::Decoded& ad_cur) -> bool {
@@ -1897,6 +2322,11 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
             const uint32_t rva1 = beg_rva + insns[k].pos;
             uint8_t* p1 = base + rva1;
             const std::size_t len1 = insns[k].ilen;
+            const bool cur_jcc_ok = prev_jcc_valid;
+            const uint32_t cur_jcc_rva = prev_jcc_rva;
+            const uint8_t cur_jcc_op = prev_jcc_op;
+            const uint32_t cur_jcc_tgt = prev_jcc_tgt;
+            prev_jcc_valid = false;
 
             // Check AVX2 / FMA3 / F16C first:
             const auto ad = avx2_emulation::decode(p1, len1);
@@ -1912,6 +2342,115 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
                     continue;
                 }
                 if (ad.length >= 5) {
+                    // Basic-block FMA3/AVX2-broadcast run coalescing: fuse any straight-line sequence
+                    // of >=2 FMA3 / zero-scratch AVX2 sites (bridging up to 4 native VEX AVX1 or in-place
+                    // AVX2 insns between them, zero internal jump targets) into ONE stub. When every FMA3
+                    // in the run satisfies `can_fma_zero_spill`, emit ZERO YMM spills (`leaf_t0 = 0xFF`).
+                    bool first_avx2_inp = false;
+                    const bool first_is_fma = !avx_host.fma && ad.cat == avx2_emulation::Category::fma3 &&
+                                              (ad.vex_w != 0 || !exact_fma_enabled()) &&
+                                              detail::can_fma_fast_1scratch(ad) && !(ad.mem && ad.base == 4);
+                    const bool first_is_zavx2 = !avx_host.fma &&
+                                                detail::can_avx2_zero_scratch(p1, ad, avx_host, first_avx2_inp) &&
+                                                !first_avx2_inp;
+                    if (first_is_fma || first_is_zavx2) {
+                        uint32_t used_run = (1u << ad.reg) | (1u << ad.vvvv);
+                        if (!ad.mem) used_run |= (1u << ad.rm);
+                        uint32_t used_best = used_run;
+                        bool need_scratch_run = first_is_fma && !detail::can_fma_zero_spill(ad);
+                        bool need_scratch_best = need_scratch_run;
+                        uint32_t fma_cnt = first_is_fma ? 1u : 0u;
+                        uint32_t stub_cnt = 1u;
+                        std::size_t last_stub = k;
+                        uint32_t bridge = 0;
+                        for (std::size_t j = k + 1; j < insns.size() && j <= k + 32; ++j) {
+                            const uint32_t rj = beg_rva + insns[j].pos;
+                            const std::size_t lj = insns[j].ilen;
+                            if ((rj + lj) - rva1 > 220u) break;
+                            if (is_marked_rva(rj) || insns[j].tz_lz != 0) break;
+                            const uint8_t* pj = base + rj;
+                            if (detail::is_control_flow(pj, lj)) break;
+                            const auto adj = avx2_emulation::decode(pj, lj);
+                            bool adj_avx2_inp = false;
+                            if (adj.cat == avx2_emulation::Category::fma3 &&
+                                (adj.vex_w != 0 || !exact_fma_enabled()) &&
+                                detail::can_fma_fast_1scratch(adj) && !(adj.mem && adj.base == 4)) {
+                                used_run |= (1u << adj.reg) | (1u << adj.vvvv);
+                                if (!adj.mem) used_run |= (1u << adj.rm);
+                                if (!detail::can_fma_zero_spill(adj)) need_scratch_run = true;
+                                ++fma_cnt;
+                                ++stub_cnt;
+                                last_stub = j;
+                                used_best = used_run;
+                                need_scratch_best = need_scratch_run;
+                                bridge = 0;
+                            } else if (detail::can_avx2_zero_scratch(pj, adj, avx_host, adj_avx2_inp)) {
+                                used_run |= (1u << adj.reg) | (1u << adj.vvvv);
+                                if (!adj.mem) used_run |= (1u << adj.rm);
+                                if (!adj_avx2_inp) {
+                                    ++stub_cnt;
+                                    last_stub = j;
+                                    used_best = used_run;
+                                    need_scratch_best = need_scratch_run;
+                                    bridge = 0;
+                                } else if (bridge < 4) {
+                                    ++bridge;
+                                } else {
+                                    break;
+                                }
+                            } else if (bridge < 4 &&
+                                       (adj.cat == avx2_emulation::Category::none ||
+                                        (adj.vmap == 2 && (adj.op == 0x18 || adj.op == 0x19) && adj.mem)) &&
+                                       bmi_emulation::decode(pj, lj).op == bmi_emulation::Op::none &&
+                                       detail::scan_native_vex_leaf(pj, lj, used_run)) {
+                                ++bridge;
+                            } else {
+                                break;
+                            }
+                        }
+                        if (stub_cnt >= 2 && fma_cnt >= 1) {
+                            const uint8_t rt0 = need_scratch_best ? detail::pick_scratch_ymm(used_best) : 0xFFu;
+                            const uint32_t span = (beg_rva + insns[last_stub].pos + insns[last_stub].ilen) - rva1;
+                            if ((!need_scratch_best || rt0 != 0xFF) && span >= 5u && span <= 240u) {
+                                const int32_t stk = need_scratch_best ? 32 : 0;
+                                std::vector<uint8_t> dry;
+                                bool dry_ok = true;
+                                if (need_scratch_best) {
+                                    detail::emit_lea_rsp(dry, -32);
+                                    detail::emit_vmovdqu_rsp(dry, true, rt0, 0);
+                                }
+                                for (std::size_t j = k; j <= last_stub; ++j) {
+                                    const uint32_t rj = beg_rva + insns[j].pos;
+                                    const std::size_t lj = insns[j].ilen;
+                                    const uint8_t* pj = base + rj;
+                                    const auto adj = avx2_emulation::decode(pj, lj);
+                                    if (adj.cat == avx2_emulation::Category::fma3) {
+                                        if (detail::can_fma_zero_spill(adj)) {
+                                            dry_ok = detail::emit_fma_zero_spill_ops(
+                                                dry, adj, stk, img_base + rj + lj, img_base + rva1);
+                                        } else {
+                                            dry_ok = detail::emit_fma_fast_1scratch_ops(
+                                                dry, adj, rt0, stk, img_base + rj + lj, img_base + rva1);
+                                        }
+                                    } else {
+                                        dry_ok = detail::emit_second_insn(
+                                            dry, pj, lj, img_base + rj, img_base + rva1, bmi_host, avx_host);
+                                    }
+                                    if (!dry_ok) break;
+                                }
+                                if (dry_ok) {
+                                    PendingStub ps{SiteKind::fma_run, rva1, uint8_t(span), 0, {}, {}};
+                                    ps.leaf_len = uint16_t(span);
+                                    ps.leaf_t0 = rt0;
+                                    ps.leaf_fma_cnt = uint8_t(std::min<uint32_t>(fma_cnt, 255u));
+                                    pending.push_back(std::move(ps));
+                                    k = last_stub;
+                                    prev_avail = false;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     const SiteKind sk = ad.cat == avx2_emulation::Category::fma3 ? SiteKind::fma3
                                       : ad.cat == avx2_emulation::Category::f16c ? SiteKind::f16c
                                                                                  : SiteKind::avx2;
@@ -1953,6 +2492,16 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
                 }
                 if (!did_patch && fuse_4b && ad.length == 4) {
                     did_patch = try_back_fuse(rva1, 1, {}, ad);
+                }
+                if (!did_patch && fuse_4b && back_fuse && ad.length == 4 && cur_jcc_ok &&
+                    !is_marked_rva(rva1)) {
+                    std::vector<uint8_t> dry;
+                    if (detail::emit_avx2_fma_body(dry, ad, img_base + rva1, img_base + cur_jcc_rva, avx_host)) {
+                        pending.push_back({SiteKind::jcc_prefix, cur_jcc_rva, 6, cur_jcc_op, {}, ad, cur_jcc_tgt, false});
+                        did_patch = true;
+                        prev_avail = false;
+                        continue;
+                    }
                 }
                 if (did_patch) {
                     const auto& b = pending.back();
@@ -2072,6 +2621,15 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
                     prev_in_pending = false;
                     prev_rva = rva1;
                     prev_len = uint8_t(len1);
+                    if (len1 == 2 && p1[0] >= 0x70 && p1[0] <= 0x7F) {
+                        const int64_t tgt = int64_t(rva1) + 2 + int8_t(p1[1]);
+                        if (tgt >= 0 && tgt < int64_t(image_size)) {
+                            prev_jcc_valid = true;
+                            prev_jcc_rva = rva1;
+                            prev_jcc_op = p1[0];
+                            prev_jcc_tgt = uint32_t(tgt);
+                        }
+                    }
                 }
             }
         }
@@ -2124,12 +2682,24 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
         while (p < glen) {
             while (p < glen && g[p] == 0xCC) ++p;
             if (p >= glen) break;
+            // Walk on instruction boundaries so an instruction whose displacement byte is 0xCC
+            // (e.g. `jmp short -0x34` = `EB CC` right before `CC` padding) is not truncated.
             std::size_t sub_end = p;
-            while (sub_end < glen && !(sub_end + 1 < glen && g[sub_end] == 0xCC && g[sub_end + 1] == 0xCC)) ++sub_end;
-            while (sub_end > p && g[sub_end - 1] == 0xCC) --sub_end;
-            if (sub_end > p && mark_block_targets(gb + uint32_t(p), gb + uint32_t(sub_end), true))
+            bool ok_decode = true;
+            while (sub_end < glen) {
+                if (g[sub_end] == 0xCC) break;
+                const std::size_t ilen = bmi_emulation::detail::insn_len64(g + sub_end, glen - sub_end, nullptr);
+                if (!ilen) { ok_decode = false; break; }
+                sub_end += ilen;
+            }
+            if (ok_decode && sub_end > p && mark_block_targets(gb + uint32_t(p), gb + uint32_t(sub_end), true))
                 valid_blocks.push_back({gb + uint32_t(p), gb + uint32_t(sub_end)});
-            p = sub_end + 1;
+            if (sub_end <= p) {
+                while (p < glen && !(p + 1 < glen && g[p] == 0xCC && g[p + 1] == 0xCC)) ++p;
+                while (p < glen && g[p] == 0xCC) ++p;
+            } else {
+                p = sub_end;
+            }
         }
     }
 
@@ -2143,7 +2713,13 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
 
     if (pending.empty()) return st;
 
-    const std::size_t reserve_bytes = (pending.size() * 128u + 0xFFFFu) & ~std::size_t(0xFFFFu);
+    std::size_t est_bytes = 0;
+    for (const auto& s : pending) {
+        est_bytes += (s.kind == SiteKind::fma_leaf || s.kind == SiteKind::fma_run)
+                         ? (std::size_t(s.leaf_len) * 3u + 64u)
+                         : 128u;
+    }
+    const std::size_t reserve_bytes = (est_bytes + 0xFFFFu) & ~std::size_t(0xFFFFu);
     uint8_t* stubs = detail::reserve_stub_region(img_base, img_base + image_size, reserve_bytes);
     if (!stubs) return st;
 
@@ -2166,6 +2742,44 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
         } else if (s.kind == SiteKind::bmi_fused_4b) {
             ok = detail::emit_bmi_body(body, s.bd, site_va, stub_va, bmi_host) &&
                  detail::emit_second_insn(body, site_ptr + 4, s.ins2_len, site_va + 4, stub_va, bmi_host, avx_host);
+        } else if (s.kind == SiteKind::fma_leaf || s.kind == SiteKind::fma_run) {
+            const bool need_scratch = (s.leaf_t0 != 0xFFu);
+            const int32_t stk = need_scratch ? 32 : 0;
+            if (need_scratch) {
+                detail::emit_lea_rsp(body, -32);
+                detail::emit_vmovdqu_rsp(body, true, s.leaf_t0, 0);
+            }
+            ok = true;
+            std::size_t lpos = 0;
+            const std::size_t body_len =
+                (s.kind == SiteKind::fma_leaf) ? (std::size_t(s.leaf_len) - 1u) : std::size_t(s.leaf_len);
+            while (lpos < body_len) {
+                const std::size_t lk = bmi_emulation::detail::insn_len64(site_ptr + lpos, body_len - lpos, nullptr);
+                if (!lk) { ok = false; break; }
+                const auto adk = avx2_emulation::decode(site_ptr + lpos, lk);
+                if (adk.cat == avx2_emulation::Category::fma3) {
+                    if (detail::can_fma_zero_spill(adk)) {
+                        ok = detail::emit_fma_zero_spill_ops(body, adk, stk, site_va + lpos + lk, stub_va);
+                    } else {
+                        ok = detail::emit_fma_fast_1scratch_ops(body, adk, s.leaf_t0, stk, site_va + lpos + lk,
+                                                                stub_va);
+                    }
+                } else {
+                    ok = detail::emit_second_insn(body, site_ptr + lpos, lk, site_va + lpos, stub_va, bmi_host,
+                                                  avx_host);
+                }
+                if (!ok) break;
+                lpos += lk;
+            }
+            if (ok && lpos == body_len) {
+                if (need_scratch) {
+                    detail::emit_vmovdqu_rsp(body, false, s.leaf_t0, 0);
+                    detail::emit_lea_rsp(body, 32);
+                }
+                if (s.kind == SiteKind::fma_leaf) detail::emit_u8(body, 0xC3);  // ret directly from stub
+            } else {
+                ok = false;
+            }
         } else if (s.kind == SiteKind::avx2 || s.kind == SiteKind::fma3 || s.kind == SiteKind::f16c) {
             ok = detail::emit_avx2_fma_body(body, s.ad, site_va, stub_va, avx_host);
         } else if (s.kind == SiteKind::fused_4b) {
@@ -2186,6 +2800,14 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
             }
         } else if (s.kind == SiteKind::native_prefix) {
             ok = detail::emit_second_insn(body, site_ptr, s.ins2_len, site_va, stub_va, bmi_host, avx_host);
+        } else if (s.kind == SiteKind::jcc_prefix) {
+            const int64_t jrel = int64_t(img_base + s.target_rva) - int64_t(stub_va + 6);
+            if (jrel >= INT32_MIN && jrel <= INT32_MAX) {
+                detail::emit_u8(body, 0x0F);
+                detail::emit_u8(body, uint8_t(0x80u | (s.ins2_len & 0x0Fu)));
+                detail::emit_i32(body, int32_t(jrel));
+                ok = detail::emit_avx2_fma_body(body, s.ad, site_va + 2, stub_va, avx_host);
+            }
         }
         if (ok && !s.tails.empty()) {
             for (const auto& t : s.tails) {
@@ -2205,10 +2827,12 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
         }
         if (!ok) continue;
 
-        const uint64_t resume_va = s.has_target ? (img_base + s.target_rva) : (site_va + s.span_len);
-        const int64_t jump_back = int64_t(resume_va) - int64_t(stub_va + body.size() + 5);
-        if (jump_back < INT32_MIN || jump_back > INT32_MAX) continue;
-        detail::emit_jmp_rel32(body, stub_va, resume_va);
+        if (s.kind != SiteKind::fma_leaf) {
+            const uint64_t resume_va = s.has_target ? (img_base + s.target_rva) : (site_va + s.span_len);
+            const int64_t jump_back = int64_t(resume_va) - int64_t(stub_va + body.size() + 5);
+            if (jump_back < INT32_MIN || jump_back > INT32_MAX) continue;
+            detail::emit_jmp_rel32(body, stub_va, resume_va);
+        }
 
         if (used + body.size() > reserve_bytes) break;
         if (used + body.size() > committed) {
@@ -2227,10 +2851,20 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
         for (uint8_t k = 5; k < s.span_len; ++k) site_ptr[k] = 0x90;
 
         if (s.kind == SiteKind::bmi || s.kind == SiteKind::bmi_fused_4b) ++st.bmi_stubs;
-        else if (s.kind == SiteKind::fma3) ++st.fma3_stubs;
+        else if (s.kind == SiteKind::fma3) {
+            ++st.fma3_stubs;
+            if (detail::can_fma_zero_spill(s.ad)) ++st.fma3_zero_spill;
+        } else if (s.kind == SiteKind::fma_leaf || s.kind == SiteKind::fma_run) {
+            st.fma3_stubs += s.leaf_fma_cnt;
+            ++st.fma3_leaf_funcs;
+            if (s.leaf_t0 == 0xFFu) {
+                ++st.fma3_runs_zero_spill;
+                st.fma3_zero_spill += s.leaf_fma_cnt;
+            }
+        }
         else if (s.kind == SiteKind::f16c) ++st.f16c_stubs;
         else if (s.kind == SiteKind::lzcnt_xor || s.kind == SiteKind::cnt_fused_4b) ++st.cnt_fused_4b;
-        else if (s.kind == SiteKind::fused_4b) { ++st.avx2_stubs; ++st.avx2_fused_4b; }
+        else if (s.kind == SiteKind::fused_4b || s.kind == SiteKind::jcc_prefix) { ++st.avx2_stubs; ++st.avx2_fused_4b; }
         else if (s.kind == SiteKind::native_prefix) {}
         else ++st.avx2_stubs;
         for (const auto& t : s.tails) {

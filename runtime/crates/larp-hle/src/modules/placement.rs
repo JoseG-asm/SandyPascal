@@ -278,7 +278,7 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
-    if let Some(mask) = bound_to() {
+    if let Some(mask) = effective_worker_mask() {
         larp_gpu::set_frame_threads(mask.count_ones() as usize);
         larp_gpu::on_frame_thread(frame_thread);
         if background_ecores_mask().is_some() {
@@ -451,9 +451,9 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+/// Binds `thread` to [`effective_worker_mask`]'s processors, if any.
 fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+    let Some(mask) = effective_worker_mask() else { return };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -505,13 +505,148 @@ impl AudioCores {
     }
 }
 
-fn bind_audio(thread: *mut c_void, policy: AudioCores) {
-    if let Some(mask) = policy.mask(placement()) {
-        // SAFETY: a host thread handle and a subset of the process mask.
-        if unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, mask) } == 0 {
-            tracing::debug!("audio: host declined thread affinity");
-        }
+/// Computes `(audio_mask, worker_mask)` by reserving the top 2 logical processors
+/// (1 physical core + SMT sibling) when `proc_mask` has at least 8 logical threads.
+fn select_dedicated_masks(proc_mask: usize) -> Option<(usize, usize)> {
+    if proc_mask.count_ones() < 8 {
+        return None;
     }
+    let mut rem = proc_mask;
+    let mut audio_mask = 0usize;
+    for _ in 0..2 {
+        let bit = 1usize << (usize::BITS - 1 - rem.leading_zeros());
+        audio_mask |= bit;
+        rem &= !bit;
+    }
+    let worker_mask = proc_mask & !audio_mask;
+    (audio_mask != 0 && worker_mask != 0).then_some((audio_mask, worker_mask))
+}
+
+fn combine_worker_mask(bound: Option<usize>, dedicated_worker: Option<usize>) -> Option<usize> {
+    match (bound, dedicated_worker) {
+        (Some(b), Some(w)) => {
+            let masked = b & w;
+            Some(if masked != 0 { masked } else { b })
+        }
+        (Some(b), None) => Some(b),
+        (None, Some(w)) => Some(w),
+        (None, None) => None,
+    }
+}
+
+/// Opt-in (`LARP_AUDIO_DEDICATED_CORE=1`): reserves the top 2 logical processors
+/// (1 physical core + its SMT sibling on Intel/AMD CPUs with >= 8 logical threads)
+/// exclusively for the real audio mixer thread(s) identified via DSP/XMA calls,
+/// while all non-audio title threads (`title-main`, render, job workers) and
+/// layer threads (`thin`, `submit-ahead`, XMA/APU workers) stay on `worker_mask`.
+fn dedicated_core_masks() -> Option<(usize, usize)> {
+    static MASKS: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    *MASKS.get_or_init(|| {
+        let on = matches!(
+            std::env::var("LARP_AUDIO_DEDICATED_CORE").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "true" | "yes")
+        );
+        if !on {
+            return None;
+        }
+        let mut proc_mask: usize = 0;
+        let mut sys_mask: usize = 0;
+        // SAFETY: current process pseudo-handle and stack masks.
+        let ok = unsafe {
+            windows_sys::Win32::System::Threading::GetProcessAffinityMask(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                &raw mut proc_mask,
+                &raw mut sys_mask,
+            ) != 0
+        };
+        if !ok {
+            return None;
+        }
+        let (audio_mask, worker_mask) = select_dedicated_masks(proc_mask)?;
+        tracing::info!(
+            audio_mask = format_args!("{audio_mask:#x}"),
+            worker_mask = format_args!("{worker_mask:#x}"),
+            "audio: dedicated physical core reserved exclusively for real audio mixer (LARP_AUDIO_DEDICATED_CORE=1)"
+        );
+        Some((audio_mask, worker_mask))
+    })
+}
+
+pub(crate) fn dedicated_audio_core_mask() -> Option<usize> {
+    dedicated_core_masks().map(|(audio, _)| audio)
+}
+
+fn dedicated_worker_mask() -> Option<usize> {
+    dedicated_core_masks().map(|(_, worker)| worker)
+}
+
+fn effective_worker_mask() -> Option<usize> {
+    combine_worker_mask(bound_to(), dedicated_worker_mask())
+}
+
+thread_local! {
+    /// True once the calling thread has called an audio mixer HLE entry point
+    /// (`XDspSubmitCommand` or `Xma::advance_read`) at `TIME_CRITICAL` priority.
+    static AUDIO_MIXER_THREAD: Cell<bool> = const { Cell::new(false) };
+    /// True once `pin_audio_mixer_thread` has finished checking/applying affinity on this thread.
+    static AUDIO_MIXER_PINNED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Fast (~0.3 ns TLS) check: true ONLY on the real title audio mixer thread(s),
+/// NOT on `title-main` or D3D12/RTSS render threads that also run at `TIME_CRITICAL`.
+#[inline(always)]
+pub(crate) fn is_audio_mixer_thread() -> bool {
+    AUDIO_MIXER_THREAD.get()
+}
+
+/// Marks the calling thread as a real title audio mixer thread and, when
+/// `LARP_AUDIO_DEDICATED_CORE=1` is active and the thread runs at
+/// `THREAD_PRIORITY_TIME_CRITICAL`, pins it exclusively to the reserved audio core.
+#[inline]
+pub(crate) fn mark_audio_mixer_thread(source: &'static str) {
+    if AUDIO_MIXER_PINNED.get() {
+        return;
+    }
+    mark_audio_mixer_thread_slow(source);
+}
+
+#[cold]
+fn mark_audio_mixer_thread_slow(source: &'static str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetThreadPriority, SetThreadAffinityMask};
+    let thread = current_thread();
+    // SAFETY: pseudo-handle refers to the calling thread.
+    let priority = unsafe { GetThreadPriority(thread) };
+    if priority < THREAD_PRIORITY_TIME_CRITICAL || priority == i32::MAX {
+        // Non-realtime helper/init call; do not pin or falsely mark as real-time mixer.
+        return;
+    }
+    AUDIO_MIXER_THREAD.set(true);
+    AUDIO_MIXER_PINNED.set(true);
+    let eco_qos_disabled = disable_thread_power_throttling(thread);
+    if let Some(audio_mask) = dedicated_audio_core_mask() {
+        // SAFETY: pseudo-handle and validated subset of process affinity mask.
+        let prev = unsafe { SetThreadAffinityMask(thread, audio_mask) };
+        let tid = unsafe { GetCurrentThreadId() };
+        tracing::info!(
+            tid,
+            source,
+            priority,
+            eco_qos_disabled,
+            audio_mask = format_args!("{audio_mask:#x}"),
+            prev_mask = format_args!("{prev:#x}"),
+            "audio: pinned real audio mixer thread to dedicated physical core"
+        );
+    }
+}
+
+fn bind_audio(thread: *mut c_void, policy: AudioCores) -> Option<usize> {
+    let mask = combine_worker_mask(policy.mask(placement()), dedicated_worker_mask())?;
+    // SAFETY: a host thread handle and a subset of the process mask.
+    if unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, mask) } == 0 {
+        tracing::debug!("audio: host declined thread affinity");
+        return None;
+    }
+    Some(mask)
 }
 
 fn disable_thread_power_throttling(thread: *mut c_void) -> bool {
@@ -586,13 +721,28 @@ pub(crate) fn audio_mmcss() -> bool {
 pub(crate) fn audio_thread(priority: Option<i32>, role: &'static str, mmcss: bool) -> Option<ProAudio> {
     console_float_mode();
     let thread = current_thread();
-    bind_audio(thread, AudioCores::get());
+    let policy = AudioCores::get();
+    let mut bound = bind_audio(thread, policy);
     let priority = priority?;
     let high_qos = disable_thread_power_throttling(thread);
     // SAFETY: the pseudo-handle refers to this worker.
     let raised = unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) != 0 };
     let guard = if mmcss { register_pro_audio() } else { None };
-    tracing::info!(role, priority, raised, high_qos, mmcss = guard.is_some(), "audio: worker scheduling");
+    // Windows `AvSetMmThreadCharacteristicsW` resets thread affinity back to the
+    // process mask. Re-apply audio worker affinity AFTER MMCSS registration so
+    // layer workers (XMA/DSP/APU) never drift onto the dedicated audio mixer core.
+    if guard.is_some() {
+        bound = bind_audio(thread, policy);
+    }
+    tracing::info!(
+        role,
+        priority,
+        raised,
+        high_qos,
+        mmcss = guard.is_some(),
+        affinity = ?bound.map(|m| format!("{m:#x}")),
+        "audio: worker scheduling"
+    );
     guard
 }
 
@@ -730,7 +880,7 @@ pub extern "system" fn CreateThread(
     } else {
         (start, parameter, None)
     };
-    let bind_before_start = bound_to().is_some();
+    let bind_before_start = effective_worker_mask().is_some();
     let host_flags = if bind_before_start { flags | CREATE_SUSPENDED } else { flags };
     let thread = create(attributes, stack, start, parameter, host_flags, id);
     if thread.is_null() {
@@ -752,7 +902,7 @@ pub extern "system" fn CreateThread(
 /// better cores); in the other modes the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
-    match bound_to() {
+    match effective_worker_mask() {
         Some(bound) => {
             SAID.call_once(|| {
                 tracing::debug!(
@@ -1007,12 +1157,20 @@ fn set_thread_priority(
     }
     if priority == THREAD_PRIORITY_TIME_CRITICAL {
         let eco_qos_disabled = disable_thread_power_throttling(thread);
-        if AudioCores::get().overrides_title(mode()) {
+        // Do NOT blanket-pin every TIME_CRITICAL thread to the dedicated audio core:
+        // GTA VI also runs `title-main` and the D3D12/Present thread at TIME_CRITICAL.
+        // Only the actual audio mixer thread is surgically pinned in `mark_audio_mixer_thread`.
+        if dedicated_audio_core_mask().is_none() && AudioCores::get().overrides_title(mode()) {
             bind_audio(thread, AudioCores::Primary);
         }
         static LOGGED: OnceLock<()> = OnceLock::new();
         LOGGED.get_or_init(|| {
-            tracing::info!(eco_qos_disabled, mmcss_opt_in = mmcss, "audio: time-critical title thread")
+            tracing::info!(
+                eco_qos_disabled,
+                mmcss_opt_in = mmcss,
+                dedicated_core = dedicated_audio_core_mask().is_some(),
+                "audio: time-critical title thread"
+            )
         });
     }
     // Remote raises after title_start and remote lowerings cannot register or
@@ -1416,5 +1574,18 @@ pub(crate) mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn dedicated_audio_masks_reserve_top_physical_core_for_8plus_threads() {
+        use super::{combine_worker_mask, select_dedicated_masks};
+        assert_eq!(select_dedicated_masks(0x003F), None); // 6T < 8T: disabled
+        assert_eq!(select_dedicated_masks(0x00FF), Some((0x00C0, 0x003F))); // 8T -> top 2
+        assert_eq!(select_dedicated_masks(0xFFFF), Some((0xC000, 0x3FFF))); // 16T Xeon -> CPUs 14-15 vs 0-13
+        assert_eq!(combine_worker_mask(None, Some(0x3FFF)), Some(0x3FFF));
+        assert_eq!(combine_worker_mask(Some(0x0FFF), Some(0x3FFF)), Some(0x0FFF));
+        assert_eq!(combine_worker_mask(Some(0xC000), Some(0x3FFF)), Some(0xC000)); // never collapses to 0
+        assert_eq!(combine_worker_mask(Some(0x0FFF), None), Some(0x0FFF));
+        assert_eq!(combine_worker_mask(None, None), None);
     }
 }

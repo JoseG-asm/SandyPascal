@@ -30,6 +30,8 @@ foreach($dir in 'launcher','runtime'){
  if($LASTEXITCODE){throw 'Launcher tests failed'}
  cargo build @options
  }else{
+ $env:VODKA_BUILD_ID = 'SandyPascal-1.0.4'
+ $env:RUSTFLAGS = $null
  cargo build @options -p larp --bin vodka
  }
  if($LASTEXITCODE){throw "Build failed in $dir"}
@@ -44,7 +46,7 @@ Copy-Item "runtime/target/$flavour/vodka.exe" package/runtime/
 Copy-Item runtime/LICENSE,README.md package/
 # Preserve verified Pascal shader-replace from $Dependencies (do not overwrite with runtime/target/shader-replace)
 if((& ./package/runtime/vodka.exe sp-protocol) -ne 'sp-runtime-1'){throw 'Invalid runtime'}
-if((& ./package/runtime/vodka.exe sp-version) -ne '1.0.3'){throw 'Runtime version mismatch'}
+if((& ./package/runtime/vodka.exe sp-version) -ne '1.0.4'){throw 'Runtime version mismatch'}
 $staging=New-Item -ItemType Directory -Path (Join-Path $PWD ("package/defaults-"+[Guid]::NewGuid()))
 Push-Location $staging.FullName
 try{

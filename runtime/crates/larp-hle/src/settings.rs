@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
 
-pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, SCRIPT_BACK, input_with_pad_ids};
+pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, SCRIPT_BACK, input_with_pad_ids, on_window_mouse};
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
     input_with_keys,
@@ -114,6 +114,10 @@ impl Opt {
 
 struct State {
     path: PathBuf,
+    custom_path: PathBuf,
+    preset_path: PathBuf,
+    preset: menu::GraphicsPreset,
+    preset_modified: bool,
     file: file::File,
     opts: Vec<Opt>,
     menu: menu::Menu,
@@ -286,16 +290,21 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     }
 }
 
+fn shadow_mode_from_value(value: Option<f64>) -> larp_gpu::shadow_rendering::Mode {
+    match value {
+        Some(1.0) => larp_gpu::shadow_rendering::Mode::Near,
+        Some(2.0) => larp_gpu::shadow_rendering::Mode::Off,
+        Some(3.0) => larp_gpu::shadow_rendering::Mode::Close,
+        _ => larp_gpu::shadow_rendering::Mode::All,
+    }
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
     use larp_gpu::reflex::{self, Mode};
     match target {
-        Target::ShadowRendering => larp_gpu::shadow_rendering::set(match value {
-            Some(1.0) => larp_gpu::shadow_rendering::Mode::Near,
-            Some(2.0) => larp_gpu::shadow_rendering::Mode::Off,
-            _ => larp_gpu::shadow_rendering::Mode::All,
-        }),
+        Target::ShadowRendering => larp_gpu::shadow_rendering::set(shadow_mode_from_value(value)),
         Target::SunShadowTile | Target::MirrorScale => {}
         Target::Reflex => reflex::set(match value {
             Some(0.0) => Mode::Off,
@@ -498,8 +507,21 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    let custom_path = path.with_file_name("settings-custom.ini");
+    let preset_path = path.with_file_name("settings-preset.txt");
+    if !custom_path.exists() {
+        let _ = menu::save_custom_snapshot(&custom_path, &opts);
+    }
+    let preset = std::fs::read_to_string(&preset_path)
+        .ok()
+        .and_then(|t| menu::GraphicsPreset::from_id(t.trim()))
+        .unwrap_or(menu::GraphicsPreset::Custom);
     *state() = Some(State {
         path,
+        custom_path,
+        preset_path,
+        preset,
+        preset_modified: false,
         file,
         opts,
         menu: menu::Menu::default(),
@@ -834,9 +856,9 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
                 "small_cull_threshold" => {
                     if s < 1.0 {
                         if base > 0.0 {
-                            (base / s).min(4.0)
+                            (base / s).min(12.0)
                         } else {
-                            ((1.0 - s) * 2.5).clamp(0.0, 4.0)
+                            ((1.0 - s) * 6.0).clamp(0.0, 12.0)
                         }
                     } else {
                         base
@@ -1147,7 +1169,7 @@ pub unsafe fn asking(manager: usize) {
         };
         o.running = pick;
         if o.def.target == Target::ShadowRendering {
-            ours(o.def.target, o.written());
+            larp_gpu::shadow_rendering::set_live(shadow_mode_from_value(o.written()));
             recalc_shadows = true;
             given.push(format!("shadow_rendering={}", o.text(pick)));
         } else if o.def.target == Target::DrawScale {
@@ -1328,6 +1350,10 @@ mod tests {
         let on = parse(def, "on").unwrap();
         *state() = Some(State {
             path: path.clone(),
+            custom_path: path.with_file_name("larp-rr-menu-custom.ini"),
+            preset_path: path.with_file_name("larp-rr-menu-preset.txt"),
+            preset: menu::GraphicsPreset::Custom,
+            preset_modified: false,
             file: file::File::parse(contents),
             opts: vec![Opt { def, wanted: off, running: off, queued: None, title: None, env: None }],
             menu: menu::Menu::default(),

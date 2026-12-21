@@ -69,7 +69,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             close_on_launch: false,
-            async_compute: true,
+            async_compute: false,
             submit_ahead: true,
             defer_lists: true,
             thin_submit_ahead: true,
@@ -77,8 +77,8 @@ impl Default for EngineConfig {
             smart_barriers: true,
             pingpong_scratch: true,
             audio_lock: true,
-            audio_buffer_ms: 120,
-            xma_hold_ms: 250,
+            audio_buffer_ms: 200,
+            xma_hold_ms: 350,
             dsp_mode: "async".to_owned(),
             title_priority_max: 1,
             disable_ecoqos: true,
@@ -88,7 +88,7 @@ impl Default for EngineConfig {
             rain_fix: true,
             ambient: "0.60".to_owned(),
             ambient_chroma_scrub: true,
-            driver_cache_trim: false,
+            driver_cache_trim: true,
         }
     }
 }
@@ -268,7 +268,7 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
 
     if !portable::custom(paths) {
-        for key in ["LARP_ASYNC_COMPUTE","LARP_SUBMIT_AHEAD","LARP_DEFER_LISTS","LARP_THIN_SUBMIT_AHEAD","LARP_HEAP_SCATTER","LARP_SMART_BARRIERS","LARP_PINGPONG_SCRATCH","LARP_TITLE_PRIORITY_MAX","LARP_DISABLE_ECOQOS","LARP_SKIP_SHADOW_MESH","LARP_AMBIENT","LARP_DRIVER_CACHE_TRIM"]{
+        for key in ["LARP_ASYNC_COMPUTE","LARP_SUBMIT_AHEAD","LARP_DEFER_LISTS","LARP_THIN_SUBMIT_AHEAD","LARP_HEAP_SCATTER","LARP_SMART_BARRIERS","LARP_PINGPONG_SCRATCH","LARP_TITLE_PRIORITY_MAX","LARP_DISABLE_ECOQOS","LARP_SKIP_SHADOW_MESH","LARP_AMBIENT","LARP_DRIVER_CACHE_TRIM","LARP_DSP_MODE"]{
             cmd.env_remove(key);
         }
     }

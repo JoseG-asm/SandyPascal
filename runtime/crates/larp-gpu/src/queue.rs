@@ -400,7 +400,18 @@ impl Ahead {
                 WAITING_LEN.store(waiting.len(), Ordering::Release);
             }
         }
-        release_held(false, Releaser::Queue);
+        let coalesce_release = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| {
+                !matches!(
+                    std::env::var("LARP_SUBMIT_AHEAD_COALESCE_RELEASE").ok().as_deref().map(str::trim),
+                    Some("0" | "off" | "false" | "no")
+                )
+            })
+        };
+        if pushed || !coalesce_release || !crate::submitahead::has_more_queued() {
+            release_held(false, Releaser::Queue);
+        }
         let release_us = t2.elapsed().as_micros() as u64;
         crate::submitahead::add_breakdown(wait_thin_us, submit_us, release_us);
     }

@@ -57,13 +57,21 @@ pub fn game(p: &Paths) -> PathBuf {
     discovery::resolve(&p.game_root,text(&config(p)["game"]))
 }
 fn supported(g: &Value) -> bool {
-    g["dx12"] == true && g["wave"] == true && number(&g["sm"]) >= 102
+    g["dx12"] == true
+        && g["wave"] == true
+        && number(&g["sm"]) >= 102
         && number(&g["lanes"]) <= 32
         && g["max_lanes"].as_u64().is_none_or(|n| n >= 32)
+        && (g["uma"] == true || g["vram"].as_u64().is_none_or(|v| v >= 1024))
 }
 fn architecture(s: &str) -> &'static str {
     for (k, a) in [
         ("GTX 10", "Pascal"),
+        ("P106", "Pascal"),
+        ("P104", "Pascal"),
+        ("P102", "Pascal"),
+        ("Quadro P", "Pascal"),
+        ("TITAN X", "Pascal"),
         ("GTX 16", "Turing"),
         ("RTX 20", "Turing"),
         ("RTX 30", "Ampere"),
@@ -74,7 +82,9 @@ fn architecture(s: &str) -> &'static str {
         ("RX 7", "RDNA 3"),
         ("RX 9", "RDNA 4"),
         ("Arc(TM) A", "Alchemist"),
+        ("Arc A", "Alchemist"),
         ("Arc(TM) B", "Battlemage"),
+        ("Arc B", "Battlemage"),
     ] {
         if let Some((_, tail)) = s.split_once(k) {
             if !k.starts_with("RX") || tail.bytes().take_while(u8::is_ascii_digit).count() == 3 {
@@ -103,17 +113,32 @@ fn scale_env(scale: &str) -> &'static str {
         _ => "0.667",
     }
 }
-fn tune_threads(cores: u64, threads: u64, emulated_cpu: bool) -> (u64, u64) {
+fn tune_threads(cores: u64, threads: u64, _emulated_cpu: bool) -> (u64, u64) {
     if threads <= 4 {
-        (5, 2)
+        (3, 2)
     } else if cores <= 5 || threads <= 8 {
-        (5, 4)
+        (4, 4)
     } else if cores <= 7 || threads <= 12 {
-        (6, 6)
+        (5, 5)
     } else if cores <= 9 || threads <= 16 {
-        if emulated_cpu { (8, 8) } else { (6, 6) }
+        (6, 7)
     } else {
-        (8, 8)
+        (7, 8)
+    }
+}
+fn dstorage_cache_gb(h: &Value) -> u64 {
+    let free_mb = number(&h["storage"][1]["free"]);
+    let free_mb = if free_mb > 0 { free_mb } else { number(&h["storage"][0]["free"]) };
+    if free_mb >= 60_000 {
+        16
+    } else if free_mb >= 35_000 {
+        8
+    } else if free_mb >= 20_000 {
+        4
+    } else if free_mb >= 10_000 {
+        2
+    } else {
+        1
     }
 }
 fn derive(h: &Value, c: &Value) -> Res<Value> {
@@ -159,10 +184,16 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         _ => return Err("Неизвестный режим".into()),
     };
     let (subrender, thin) = tune_threads(cores, threads, cpu == "emulated");
-    // Do not infer queue safety from a marketing string or an unknown PCI ID.
+    // Safe single-graphics-queue default across all GPU vendors & drivers
+    // (eliminates DXGI_ERROR_INVALID_CALL 0x887A0001 on Pascal GTX 10xx,
+    // Blackwell RTX 50xx, AMD, and Intel). Users can opt in via Custom mode.
     let nvidia = number(&g["vendor"]) == 0x10de;
-    let async_compute = nvidia;
+    let async_compute = false;
     let pascal = nvidia && mesh == "emulated" && g["mesh"] == false;
+    let audio_dedicated_core = cores >= 6 && threads >= 12;
+    let dsp_mode = if threads <= 4 { "sync" } else { "async" };
+    let driver_cache_trim = ram > 0 && ram <= 20_000;
+    let mesh_scratch_mb: u64 = if vram > 0 && vram <= 6144 { 192 } else { 288 };
     let w = number(&h["width"]);
     let y = number(&h["height"]);
     let res = [
@@ -187,7 +218,7 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     .unwrap_or("1280x720");
     let workers = threads.saturating_sub(if limited { 3 } else { 2 }).clamp(1, 24).min(cores);
     let workers = if low || !nvidia { workers.min(4) } else { workers };
-    let world = if limited || low || !nvidia { 1 } else { (cores / 4).clamp(1, 4) };
+    let world = if limited || low || !nvidia { 1 } else { (cores / 4).clamp(1, 2) };
     let scale_num = if scale == "F10" { "F10" } else { scale_env(scale) };
     Ok(json!({
         "gpu": g,
@@ -200,10 +231,14 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         "thin": thin,
         "async_compute": async_compute,
         "pascal": pascal,
+        "audio_dedicated_core": audio_dedicated_core,
+        "dsp_mode": dsp_mode,
+        "driver_cache_trim": driver_cache_trim,
+        "mesh_scratch_mb": mesh_scratch_mb,
         "heap_scatter": 0,
         "heap_gap": 8192,
         "entry_busy_direct": 1,
-        "disk": if h["storage"][0]["type"] == "HDD" && ram >= 24000 { 2 } else { 1 },
+        "disk": dstorage_cache_gb(h),
         "resolution": res,
         "scale": scale,
         "scale_num": scale_num,
@@ -308,13 +343,19 @@ pub fn plan(p: &Paths) -> Res<Plan> {
 }
 pub fn cache(p: &Paths, plan: &Plan) -> PathBuf {
     let v = &plan.0;
-    p.local_root.join("cache").join(format!(
-        "v103-{}-{}-{}-{}",
+    let suffix = format!(
+        "{}-{}-{}-{}",
         text(&v["gpu"]["id"]),
         text(&v["gpu"]["driver"]),
         text(&v["cpu"]),
         text(&v["mesh"])
-    ))
+    );
+    // Reuse an existing v1.0.3 warm shader & dstorage cache on upgrade (0% rebuild).
+    let prev = p.local_root.join("cache").join(format!("v103-{suffix}"));
+    if prev.is_dir() {
+        return prev;
+    }
+    p.local_root.join("cache").join(format!("v104-{suffix}"))
 }
 pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
     let a = &plan.0;
@@ -337,8 +378,9 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
     } else {
         if a["pascal"] == true {
             cmd.env("LARP_LAZY_PIPELINES", "1")
-                .env("LARP_PIPELINE_WAIT_MS", "8")
                 .env("LARP_MESH_SEGMENTS", "2")
+                .env("LARP_MESH_EXPANSION_MB", a["mesh_scratch_mb"].to_string())
+                .env("LARP_MESH_EST_GROUPS", "10")
                 .env("LARP_ELIDE_READ_ONLY_CS", "1")
                 .env("LARP_SEND_AS_PREPARED_MIN_WEIGHT", "512")
                 .env("LARP_SKIP_SHADOW_MESH", "pascal");
@@ -349,7 +391,25 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             .env("LARP_IN_WORLD_PIPELINE_WORKERS", a["world"].to_string())
             .env("LARP_SUBRENDER_WORKERS", a["subrender"].to_string())
             .env("LARP_THIN_THREADS", a["thin"].to_string())
-            .env("LARP_ASYNC_COMPUTE", if a["async_compute"] == false { "0" } else { "1" })
+            .env("LARP_SUBMIT_AHEAD", "1")
+            .env("LARP_DEFER_LISTS", "1")
+            .env("LARP_THIN_SUBMIT_AHEAD", "1")
+            .env("LARP_THIN_AHEAD_VALUE_ORDER", "1")
+            .env("LARP_SPARSE_NO_HAZARD", "1")
+            .env("LARP_SPARSE_UNMAP_BUDGET", "16")
+            .env("LARP_OPT_RELEASE_HELD", "1")
+            .env("LARP_SUBMIT_AHEAD_COALESCE_RELEASE", "1")
+            .env("LARP_SMART_BARRIERS", "1")
+            .env("LARP_PINGPONG_SCRATCH", "1")
+            .env("LARP_ASYNC_COMPUTE", if a["async_compute"] == true { "1" } else { "0" })
+            .env("LARP_AUDIO_LOCK", "1")
+            .env("LARP_AUDIO_BUFFER_MS", "200")
+            .env("LARP_XMA_HOLD_MS", "350")
+            .env("LARP_XMA_REFILL", "1")
+            .env("LARP_AUDIO_DEDICATED_CORE", if a["audio_dedicated_core"] == true { "1" } else { "0" })
+            .env("LARP_DSP_MODE", text(&a["dsp_mode"]))
+            .env("LARP_DRIVER_CACHE_TRIM", if a["driver_cache_trim"] == true { "1" } else { "0" })
+            .env("LARP_DISABLE_ECOQOS", "1")
             .env("LARP_HEAP_SCATTER", "0")
             .env("LARP_HEAP_GAP", "8192")
             .env("LARP_ENTRY_BUSY_DIRECT", "1")
@@ -444,28 +504,42 @@ fn profiles_by_vendor_and_capabilities() {
     let c = json!({"mode":"auto","gpu":"auto","cpu":"auto","mesh":"auto"});
     for (vendor, mesh, async_ok, pascal) in [
         (0x1002, false, false, false), (0x1002, true, false, false),
-        (0x8086, true, false, false), (0x10de, false, true, true),
-        (0x10de, true, true, false), (0, false, false, false)
+        (0x8086, true, false, false), (0x10de, false, false, true),
+        (0x10de, true, false, false), (0, false, false, false)
     ] {
-        let mut h = json!({"avx":true,"native":false,"cores":4,"threads":4,
-            "gpus":[{"vendor":vendor,"dx12":true,"sm":102,"wave":true,"mesh":mesh,"vram":6144}]});
+        let mut h = json!({"avx":true,"native":false,"cores":4,"threads":4,"ram":16384,
+            "storage":[{"free":40000},{"free":40000}],
+            "gpus":[
+                {"id":"virt","name":"SudoMaker Virtual Display Adapter","vendor":0,"dx12":true,"sm":102,"wave":true,"mesh":true,"vram":0,"uma":false},
+                {"id":"real","name":"NVIDIA GeForce GTX 1060","vendor":vendor,"dx12":true,"sm":102,"wave":true,"mesh":mesh,"vram":6144,"uma":false}
+            ]});
         let a = derive(&h,&c).unwrap();
+        assert_eq!(a["gpu"]["id"], "real");
         assert_eq!(a["async_compute"], async_ok);
         assert_eq!(a["pascal"], pascal);
-        assert_eq!(a["subrender"], 5);
+        assert_eq!(a["subrender"], 3);
         assert_eq!(a["thin"], 2);
         assert_eq!(a["world"], 1);
-        h["gpus"][0]["lanes"] = json!(64);
+        assert_eq!(a["audio_dedicated_core"], false);
+        assert_eq!(a["dsp_mode"], "sync");
+        assert_eq!(a["driver_cache_trim"], true);
+        assert_eq!(a["mesh_scratch_mb"], 192);
+        assert_eq!(a["disk"], 8);
+        h["gpus"][1]["lanes"] = json!(64);
         assert!(derive(&h,&c).is_err());
-        h["gpus"][0]["lanes"] = json!(16);
-        h["gpus"][0]["max_lanes"] = json!(16);
+        h["gpus"][1]["lanes"] = json!(16);
+        h["gpus"][1]["max_lanes"] = json!(16);
         assert!(derive(&h,&c).is_err());
-        h["gpus"][0]["max_lanes"] = json!(32);
+        h["gpus"][1]["max_lanes"] = json!(32);
         assert!(derive(&h,&c).is_ok());
-        h["gpus"][0]["wave"] = json!(false);
+        h["gpus"][1]["wave"] = json!(false);
         assert!(derive(&h,&c).is_err());
     }
-    assert_eq!(tune_threads(8,16,true), (8,8));
+    assert_eq!(tune_threads(4, 4, true), (3, 2));
+    assert_eq!(tune_threads(4, 8, true), (4, 4));
+    assert_eq!(tune_threads(6, 12, false), (5, 5));
+    assert_eq!(tune_threads(8, 16, true), (6, 7));
+    assert_eq!(tune_threads(12, 24, false), (7, 8));
 }
 
 #[test]

@@ -76,8 +76,89 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
-/// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
-const IDLE_US: u64 = 2_000_000;
+/// Idle unmap grace period: 2 s normally (8 s when calm with ample free VRAM),
+/// shortened to 0.5 s under VRAM pressure.
+const NORMAL_IDLE_US: u64 = 2_000_000;
+const CALM_IDLE_US: u64 = 8_000_000;
+const PRESSURE_IDLE_US: u64 = 500_000;
+/// When VRAM pressure is 0 (ample free VRAM), throttle idle unmap WDDM
+/// `UpdateTileMappings(NULL)` calls and cap unmaps per pass so fast driving
+/// never triggers 140 ms WDDM page-table stalls (`LARP_SPARSE_DEFER_UNMAP`, default ON).
+const CALM_UNMAP_INTERVAL_US: u64 = 250_000;
+static LAST_CALM_UNMAP_US: AtomicU64 = AtomicU64::new(0);
+
+fn defer_unmap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SPARSE_DEFER_UNMAP").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// Uses `D3D12_TILE_MAPPING_FLAG_NO_HAZARD` for fresh `NULL -> heap` tile maps
+/// (`LARP_SPARSE_NO_HAZARD`, default ON). Unmaps always use `FLAG_NONE`.
+pub(crate) fn no_hazard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SPARSE_NO_HAZARD").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// Maximum calm idle unmaps per `sparse::send` pass when VRAM pressure is 0
+/// (`LARP_SPARSE_UNMAP_BUDGET`, default 16; unlimited under pressure).
+fn calm_unmap_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("LARP_SPARSE_UNMAP_BUDGET")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(4, 4096))
+            .unwrap_or(16)
+    })
+}
+
+fn idle_timeout_for(level: u32, over_budget: impl FnOnce() -> bool) -> u64 {
+    if level >= 3 || over_budget() {
+        PRESSURE_IDLE_US
+    } else if level == 0 && defer_unmap_on() {
+        CALM_IDLE_US
+    } else {
+        NORMAL_IDLE_US
+    }
+}
+
+fn idle_timeout_us() -> u64 {
+    idle_timeout_for(crate::cardmem::pressure_level(), || {
+        // Avoid taking the card figures lock on every calm submission.
+        thread_local! {
+            static CALM: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+        }
+        let frame = crate::frame::current();
+        let now = crate::host::now_us();
+        if CALM.get().is_some_and(|(last, until)| frame == last && now < until) {
+            return false;
+        }
+        let over = crate::cardmem::figures().is_some_and(|f| f.over_budget());
+        if !over {
+            CALM.set(Some((frame, now + 50_000)));
+        }
+        over
+    })
+}
+
+/// Last idle start eligible this submission. Sample pressure only once
+/// the oldest chunk could expire, before taking the registry lock.
+fn idle_cutoff(now: u64, oldest: u64, timeout: impl FnOnce() -> u64) -> Option<u64> {
+    if now.saturating_sub(oldest) < PRESSURE_IDLE_US {
+        return None;
+    }
+    now.checked_sub(timeout()).filter(|&cutoff| oldest <= cutoff)
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -415,8 +496,8 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         if k.mapped {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
-            if let Some(&(front_at, _, _)) = idle.front() {
-                NEXT_IDLE_US.store(front_at.saturating_add(IDLE_US), Ordering::Release);
+            if idle.len() == 1 {
+                NEXT_IDLE_US.store(now, Ordering::Release);
             }
         } else {
             entry.chunks.remove(&c);
@@ -437,23 +518,30 @@ struct Op {
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
-/// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
+/// [`idle_timeout_us`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     let urgent = URGENT.load(Ordering::Acquire);
-    let now = if urgent {
-        crate::host::now_us()
-    } else {
-        let next = NEXT_IDLE_US.load(Ordering::Acquire);
-        if next == u64::MAX {
-            return;
+    let oldest = NEXT_IDLE_US.load(Ordering::Acquire);
+    if !urgent && oldest == u64::MAX {
+        return;
+    }
+    let now = crate::host::now_us();
+    let pressure = crate::cardmem::pressure_level();
+    let calm_paced = defer_unmap_on() && pressure == 0;
+    let mut cutoff = idle_cutoff(now, oldest, idle_timeout_us);
+    if cutoff.is_some() && calm_paced {
+        let last = LAST_CALM_UNMAP_US.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < CALM_UNMAP_INTERVAL_US {
+            cutoff = None;
+        } else {
+            LAST_CALM_UNMAP_US.store(now, Ordering::Relaxed);
         }
-        let now = crate::host::now_us();
-        if now < next {
-            return;
-        }
-        now
-    };
+    }
+    let unmap_limit = if calm_paced { calm_unmap_budget() } else { usize::MAX };
+    if !urgent && cutoff.is_none() {
+        return;
+    }
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -481,7 +569,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if cutoff.is_none_or(|last| at > last) || unmaps.len() >= unmap_limit {
                 break;
             }
             idle.pop_front();
@@ -513,16 +601,14 @@ pub(crate) fn send(host: &crate::host::Host) {
             ended.push(e.resource);
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
-        NEXT_IDLE_US.store(
-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US)),
-            Ordering::Release,
-        );
+        NEXT_IDLE_US.store(idle.front().map_or(u64::MAX, |&(at, _, _)| at), Ordering::Release);
     }
     if !unmaps.is_empty() {
-        host.tiles_send(true, |queue| update(queue, &mut unmaps));
+        host.tiles_send(true, |queue| update(queue, &mut unmaps, false));
     }
     if !maps.is_empty() {
-        host.tiles_send(false, |queue| update(queue, &mut maps));
+        let no_hazard = no_hazard_on();
+        host.tiles_send(false, |queue| update(queue, &mut maps, no_hazard));
     }
     if geometry {
         host.geometry_tiles_sent();
@@ -566,7 +652,7 @@ fn coalesce_runs(sorted: impl IntoIterator<Item = TileRun>) -> Vec<TileRun> {
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer),
 /// with contiguous tile runs coalesced into fewer regions/ranges.
-fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
+fn update(queue: &ID3D12CommandQueue, ops: &mut [Op], no_hazard: bool) {
     let group_key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
     ops.sort_by_key(|o| (group_key(o), o.tile));
     for group in ops.chunk_by(|a, b| group_key(a) == group_key(b)) {
@@ -579,11 +665,17 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
             runs.iter().map(|r| D3D12_TILED_RESOURCE_COORDINATE { X: r.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
         let sizes: Vec<D3D12_TILE_REGION_SIZE> =
             runs.iter().map(|r| D3D12_TILE_REGION_SIZE { NumTiles: r.tiles, UseBox: false.into(), ..Default::default() }).collect();
-        let flag = if group[0].heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
+        let is_map = group[0].heap.is_some();
+        let flag = if is_map { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
         let flags: Vec<D3D12_TILE_RANGE_FLAGS> = vec![flag; runs.len()];
         let offsets: Vec<u32> = runs.iter().map(|r| r.heap_tile.unwrap_or(0)).collect();
         let counts: Vec<u32> = runs.iter().map(|r| r.tiles).collect();
         let n = runs.len() as u32;
+        let map_flags = if is_map && no_hazard {
+            D3D12_TILE_MAPPING_FLAG_NO_HAZARD
+        } else {
+            D3D12_TILE_MAPPING_FLAG_NONE
+        };
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {
@@ -597,7 +689,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
                 Some(flags.as_ptr()),
                 Some(offsets.as_ptr()),
                 Some(counts.as_ptr()),
-                D3D12_TILE_MAPPING_FLAG_NONE,
+                map_flags,
             );
         }
     }
@@ -675,5 +767,15 @@ mod tests {
                 TileRun { tile: 32, tiles: 32, heap_tile: Some(200) },
             ]
         );
+    }
+
+    #[test]
+    fn calm_idle_timeout_and_hybrid11_defaults() {
+        assert!(super::no_hazard_on());
+        assert_eq!(super::calm_unmap_budget(), 16);
+        assert_eq!(super::idle_timeout_for(0, || false), super::CALM_IDLE_US);
+        assert_eq!(super::idle_timeout_for(0, || true), super::PRESSURE_IDLE_US);
+        assert_eq!(super::idle_timeout_for(1, || false), super::NORMAL_IDLE_US);
+        assert_eq!(super::idle_timeout_for(3, || false), super::PRESSURE_IDLE_US);
     }
 }

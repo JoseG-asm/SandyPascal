@@ -1279,6 +1279,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     let lazy = lazy_pipelines();
     START.call_once(|| {
         if lazy {
+            // Load the warm manifest in lazy mode too so already-cached pipelines
+            // skip recompilation across runs regardless of `LARP_LAZY_PIPELINES`.
+            super::manifest::load();
             HOLD.store(true, Ordering::Relaxed);
             LISTED_QUEUED.store(true, Ordering::Relaxed);
             tracing::info!(drawn = prior_draws().len(), "pipelines: selective startup for lazy compilation");
@@ -1882,9 +1885,15 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 
 /// Startup menu-hold burst worker count: up to 100% of logical processors
 /// (capped at 24 and by RAM) while the title waits at its menu; extra workers
-/// past `steady` exit once the hold ends (`larpcity/larp`).
+/// past `steady` exit once the hold ends (`larpcity/larp`). On 15–16 GiB PCs
+/// with ≥8 logical threads, allow 8 startup burst workers (protected by
+/// `wait_for_commit_headroom`) so cold shader rebuilds run ~2× faster.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+    let cap = match ram_gib {
+        Some(gb) if gb >= 15 && gb <= 16 => 8,
+        _ => memory_cap(ram_gib),
+    };
+    logical.clamp(2, 24).min(cap).max(default_workers_for(logical, ram_gib))
 }
 
 /// How many workers make pipelines: returns `(steady, while_held)`.
@@ -2376,9 +2385,10 @@ mod tests {
 
     #[test]
     fn worker_counts_scale_with_cpu_and_ram() {
-        // 16 GB PCs cap at 4 workers even on high-core CPUs.
+        // 16 GB PCs keep steady workers at 4, burst up to 8 during menu hold (guarded by headroom); <=14 GB stays 4.
         assert_eq!(default_workers_for(16, Some(15)), 4);
-        assert_eq!(hold_workers_for(16, Some(15)), 4);
+        assert_eq!(hold_workers_for(16, Some(15)), 8);
+        assert_eq!(hold_workers_for(16, Some(12)), 4);
         // 32 GB, 12-thread PC: capped at 8 workers (both steady and hold) to avoid RAM exhaustion (#239).
         assert_eq!(default_workers_for(12, Some(31)), 8);
         assert_eq!(hold_workers_for(12, Some(31)), 8);

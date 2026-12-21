@@ -16,7 +16,13 @@
 //! uploaded by its own worker, so a present only records the copy.
 
 mod font;
+mod menu_ui;
 pub mod perf;
+
+pub use menu_ui::{
+    MenuControl, MenuHit, MenuInspector, MenuRow, MenuView, PresetPill, RowZone, StatusTone,
+    menu_hit,
+};
 
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -47,6 +53,10 @@ pub enum Band {
     Title,
     /// The row the cursor is on.
     Selected,
+    /// Subtle mouse-hover band (no left accent bar).
+    Hover,
+    /// Elevated footer band (description / control hints).
+    Footer,
     /// A thin row with a line across.
     Rule,
     /// A bar graph across the row, oldest bar first, the newest against
@@ -135,15 +145,92 @@ fn take_away(place: Place) {
     SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
 }
 
+/// Rich Prototype A declarative view for the middle (F10) settings menu.
+static MENU_VIEW: Mutex<Option<(u64, MenuView)>> = Mutex::new(None);
+
 /// Shows `panel` in the middle from the next present on, in place of the
 /// one shown there.
 pub fn show(panel: Panel) {
+    *MENU_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    menu_ui::clear_hit_layout();
     put(Place::Middle, panel);
+}
+
+/// Shows the Prototype A Architectural Split-Pane F10 menu from the next present on.
+pub fn show_menu(view: MenuView) {
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+    *SLOTS[Place::Middle as usize].panel.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *MENU_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, view));
+    mark_shown(Place::Middle);
+}
+
+/// Scrollbar metadata for the middle (F10) panel: `(first_visible_row_idx, visible_rows, top, total)`.
+static MIDDLE_SCROLL: Mutex<Option<(usize, usize, usize, usize)>> = Mutex::new(None);
+
+/// Sets scrollbar metadata for the middle (F10) panel before calling [`show`].
+pub fn set_middle_scroll(scroll: Option<(usize, usize, usize, usize)>) {
+    *MIDDLE_SCROLL.lock().unwrap_or_else(|e| e.into_inner()) = scroll;
+}
+
+/// Hit-test geometry of the currently drawn middle (F10) panel in output pixels.
+#[derive(Debug, Clone)]
+struct MiddleLayout {
+    out_w: u32,
+    out_h: u32,
+    panel_x: u32,
+    panel_y: u32,
+    panel_w: u32,
+    panel_h: u32,
+    margin_px: u32,
+    cell_w_px: f32,
+    /// `(y0, y1)` in output pixels for every row in `panel.rows`.
+    row_ys: Vec<(u32, u32)>,
+}
+
+static MIDDLE_LAYOUT: Mutex<Option<MiddleLayout>> = Mutex::new(None);
+
+/// Result of hit-testing a normalized client-area mouse point `(0..1, 0..1)`
+/// against the active F10 panel.
+#[derive(Debug, Clone, Copy)]
+pub struct MiddleHit {
+    pub inside: bool,
+    pub row: Option<usize>,
+    pub col: u16,
+    pub rel_x: f32,
+}
+
+/// Maps a normalized window client coordinate `(nx, ny)` in `0..=1` onto the
+/// currently visible F10 (middle) panel's row and grid column.
+pub fn middle_hit(nx: f32, ny: f32) -> Option<MiddleHit> {
+    let layout = MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+    let l = layout.as_ref()?;
+    let ox = (nx.clamp(0.0, 1.0) * l.out_w as f32).round() as u32;
+    let oy = (ny.clamp(0.0, 1.0) * l.out_h as f32).round() as u32;
+    let inside = ox >= l.panel_x
+        && ox < l.panel_x + l.panel_w
+        && oy >= l.panel_y
+        && oy < l.panel_y + l.panel_h;
+    if !inside {
+        return Some(MiddleHit { inside: false, row: None, col: 0, rel_x: 0.0 });
+    }
+    let rx = ox - l.panel_x;
+    let rel_x = rx as f32 / l.panel_w.max(1) as f32;
+    let col = if rx > l.margin_px && l.cell_w_px > 0.0 {
+        ((rx - l.margin_px) as f32 / l.cell_w_px) as u16
+    } else {
+        0
+    };
+    let row = l.row_ys.iter().position(|&(y0, y1)| oy >= y0 && oy < y1);
+    Some(MiddleHit { inside: true, row, col, rel_x })
 }
 
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);
+    *MENU_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    menu_ui::clear_hit_layout();
 }
 
 /// Shows `panel` in the top left corner from the next present on, in place
@@ -173,15 +260,14 @@ pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)
 }
 
-/// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
-/// pixel of space on either side and below it.
+/// A cell of the grid before scaling.
 const CELL_W: u32 = 12;
 const GLYPH_H: u32 = 18;
 /// Rows' heights before scaling, and the panel's margin.
-const ROW_H: u32 = 26;
-const TITLE_H: u32 = 34;
-const RULE_H: u32 = 12;
-const MARGIN: u32 = 20;
+const ROW_H: u32 = 29;
+const TITLE_H: u32 = 42;
+const RULE_H: u32 = 10;
+const MARGIN: u32 = 22;
 
 /// How a panel is drawn: the scale of its pixels, and its spacing before
 /// scaling.
@@ -251,6 +337,25 @@ fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
 }
 
 impl OverlayPalette {
+    /// Signature SandyPascal architectural dark palette: matte obsidian charcoal,
+    /// hairline slate borders, crisp bone-white focus, muted sage live badges,
+    /// restrained warm amber restart markers — zero neon, zero gradients.
+    const SANDYPASCAL: Self = Self {
+        bg: [0x0b, 0x0c, 0x0e],
+        bg_elevated: [0x12, 0x13, 0x17],
+        surface: [0x18, 0x1a, 0x20],
+        surface_hover: [0x21, 0x24, 0x2c],
+        border: [0x22, 0x25, 0x2e],
+        border_strong: [0x35, 0x3a, 0x47],
+        fg: [0xf3, 0xf5, 0xf8],
+        fg_muted: [0x92, 0x99, 0xa8],
+        fg_subtle: [0x5e, 0x65, 0x74],
+        accent: [0xe8, 0xec, 0xf2],
+        ok: [0x6e, 0xbf, 0x8b],
+        warn: [0xd9, 0xa5, 0x5b],
+        danger: [0xd9, 0x73, 0x73],
+    };
+
     const EMBER: Self = Self {
         bg: [0x0c, 0x0b, 0x0a],
         bg_elevated: [0x14, 0x12, 0x10],
@@ -349,6 +454,7 @@ impl OverlayPalette {
 
     fn from_preset(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
+            "sandypascal" | "noir" | "dark" => Some(Self::SANDYPASCAL),
             "ember" => Some(Self::EMBER),
             "obsidian" => Some(Self::OBSIDIAN),
             "paper" => Some(Self::PAPER),
@@ -360,7 +466,7 @@ impl OverlayPalette {
     }
 
     fn parse(spec: &str) -> Self {
-        let mut p = Self::EMBER;
+        let mut p = Self::SANDYPASCAL;
         for part in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             if let Some((key, val)) = part.split_once('=') {
                 if key.eq_ignore_ascii_case("preset") {
@@ -394,11 +500,11 @@ impl OverlayPalette {
     }
 
     fn selected_band(&self) -> [u8; 3] {
-        blend(self.surface, self.accent, 0.20)
+        blend(self.surface_hover, self.accent, 0.08)
     }
 
     fn text(&self) -> [u8; 3] {
-        blend(self.fg, self.fg_muted, 0.12)
+        blend(self.fg, self.fg_muted, 0.14)
     }
 }
 
@@ -409,7 +515,7 @@ fn palette() -> &'static OverlayPalette {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(|s| OverlayPalette::parse(&s))
-            .unwrap_or(OverlayPalette::EMBER)
+            .unwrap_or(OverlayPalette::SANDYPASCAL)
     })
 }
 
@@ -453,7 +559,7 @@ fn row_height(band: &Band, look: &Look) -> u32 {
         Band::Rule => RULE_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
-        Band::Plain | Band::Selected => look.row,
+        Band::Plain | Band::Selected | Band::Hover | Band::Footer => look.row,
     }
 }
 
@@ -517,11 +623,13 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     }
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
-    // glyphs' size (1, or 2 for a head row's first span), text, colour.
-    let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
+    // glyphs' size (1, or 2 for a head row's first span), bold, text, colour.
+    let mut texts: Vec<(u32, u32, u32, bool, &str, [u8; 3])> = Vec::new();
+    let mut row_bounds: Vec<(u32, u32)> = Vec::with_capacity(panel.rows.len());
     for row in &panel.rows {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
+        row_bounds.push((y0, y1));
         match &row.band {
             Band::Title => {
                 fill(one, y0, width - one, y1, p.bg_elevated);
@@ -531,7 +639,15 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let left = px(look.margin / 2);
                 let right = width.saturating_sub(left);
                 fill(left, y0, right, y1, p.selected_band());
-                fill(left, y0, left + px(3).max(1), y1, p.accent);
+                fill(left, y0 + px(3), left + px(3).max(1), y1.saturating_sub(px(3)), p.accent);
+            }
+            Band::Hover => {
+                let left = px(look.margin / 2);
+                let right = width.saturating_sub(left);
+                fill(left, y0, right, y1, p.surface);
+            }
+            Band::Footer => {
+                fill(one, y0, width - one, y1, p.bg_elevated);
             }
             Band::Rule => {
                 let line = px(y + rh / 2);
@@ -585,15 +701,42 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 (true, _) => (1, first + 14),
                 (false, _) => (1, first),
             };
-            texts.push((u32::from(span.column), at, big, span.text.as_str(), tone(span.tone)));
+            let bold = matches!(row.band, Band::Title) || matches!(span.tone, Tone::Heading | Tone::Value);
+            texts.push((u32::from(span.column), at, big, bold, span.text.as_str(), tone(span.tone)));
         }
         y += rh;
     }
-    if look.border {
-        let stripe = px(2).max(1);
-        fill(one, one, width.saturating_sub(one), (one + stripe).min(height), p.accent);
+    // Optional razor-thin scrollbar along the right edge of the scrollable list.
+    if let Some((first_row, visible, top_idx, total)) = *MIDDLE_SCROLL.lock().unwrap_or_else(|e| e.into_inner())
+        && total > visible
+        && visible > 0
+        && first_row + visible <= row_bounds.len()
+        && panel.rows.first().is_some_and(|r| r.band == Band::Title)
+    {
+        let track_y0 = row_bounds[first_row].0 + px(2);
+        let track_y1 = row_bounds[first_row + visible - 1].1.saturating_sub(px(2));
+        if track_y1 > track_y0 + 4 {
+            let track_h = track_y1 - track_y0;
+            let bar_w = px(3).max(2);
+            let bar_x0 = width.saturating_sub(px(look.margin / 2) + bar_w);
+            fill(bar_x0, track_y0, bar_x0 + bar_w, track_y1, p.surface);
+            let thumb_h = ((track_h as u64 * visible as u64) / total as u64).max(px(20) as u64) as u32;
+            let thumb_h = thumb_h.min(track_h);
+            let max_top = total.saturating_sub(visible).max(1);
+            let thumb_y0 = track_y0
+                + (((track_h - thumb_h) as u64 * top_idx.min(max_top) as u64) / max_top as u64) as u32;
+            fill(bar_x0, thumb_y0, bar_x0 + bar_w, thumb_y0 + thumb_h, p.border_strong);
+        }
     }
-    for (column, top, big, text, colour) in texts {
+    let max_text_x = width.saturating_sub(px(look.margin));
+    for (column, top, big, bold, text, colour) in texts {
+        let start_x = px(look.margin + column * CELL_W);
+        let smooth_h = px(GLYPH_H * big).max(12);
+        // Slightly lift GDI baseline so Segoe UI sits optically centered inside the row.
+        let smooth_y = px(top).saturating_sub(px(1));
+        if font::draw_smooth_text(&mut pixels, width, height, start_x, smooth_y, max_text_x, text, smooth_h, bold, colour).is_some() {
+            continue;
+        }
         for (i, c) in text.chars().enumerate() {
             let column = column + i as u32 * big;
             if column + big > u32::from(panel.columns) {
@@ -604,7 +747,6 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             }
             let glyph = font::glyph(c);
             let left = look.margin + column * CELL_W + big;
-            // The picture's pixels for one of the glyph's.
             let k = look.scale * big as f32;
             let (x0, y0) = (px(left), px(top));
             let x1 = px(left + glyph[0].len() as u32 * big).min(width);
@@ -761,6 +903,7 @@ mod copy {
     struct Drawn {
         output: (u32, u32, i32),
         panel: Option<Prepared>,
+        menu_layout: Option<super::menu_ui::MenuHitLayout>,
         number: u64,
     }
 
@@ -882,7 +1025,32 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, panel: None, number: 0 });
+        let d = drawn.get_or_insert_with(|| Drawn { output, panel: None, menu_layout: None, number: 0 });
+        if place == Place::Middle {
+            let menu_snap = {
+                let guard = super::MENU_VIEW.lock().unwrap_or_else(|e| e.into_inner());
+                guard.as_ref().map(|(n, v)| (*n, if *n != d.number { Some(v.clone()) } else { None }))
+            };
+            if let Some((number, maybe_view)) = menu_snap {
+                if let Some(view) = maybe_view {
+                    let (pic, layout) = super::menu_ui::raster_menu(&view, width, height);
+                    d.panel = Some(prepare(host, &pic, format, texel, 0)?);
+                    d.menu_layout = Some(layout);
+                    d.number = number;
+                }
+                if let (Some(prepared), Some(layout)) = (d.panel.as_ref(), d.menu_layout.as_ref()) {
+                    let f = prepared.footprint.Footprint;
+                    if f.Width <= width && f.Height <= height {
+                        let x = (width - f.Width) / 2;
+                        let y = (height - f.Height) / 2;
+                        super::menu_ui::set_hit_placement(layout.clone(), width, height, x, y);
+                    }
+                    return record_prepared(list, back, width, height, place, prepared);
+                }
+                return None;
+            }
+            d.menu_layout = None;
+        }
         let look_of = |panel: &Panel| match place {
             Place::Middle => {
                 let s = scale(panel, width, height);
@@ -917,6 +1085,37 @@ mod copy {
             Place::Corner => (inset, inset),
             Place::Top => ((width - f.Width) / 2, inset),
         };
+        if place == Place::Middle {
+            if let Some(panel_snap) = SLOTS[Place::Middle as usize]
+                .panel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|(_, p)| p.clone())
+            {
+                let s = scale(&panel_snap, width, height).max(1);
+                let look = Look::menu(s);
+                let mut cur_y = super::top(&panel_snap, &look);
+                let mut row_ys = Vec::with_capacity(panel_snap.rows.len());
+                for r in &panel_snap.rows {
+                    let rh = super::row_height(&r.band, &look);
+                    row_ys.push((y + look.px(cur_y), y + look.px(cur_y + rh)));
+                    cur_y += rh;
+                }
+                *super::MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(super::MiddleLayout {
+                        out_w: width,
+                        out_h: height,
+                        panel_x: x,
+                        panel_y: y,
+                        panel_w: f.Width,
+                        panel_h: f.Height,
+                        margin_px: look.px(look.margin),
+                        cell_w_px: super::CELL_W as f32 * look.scale,
+                        row_ys,
+                    });
+            }
+        }
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -944,9 +1143,10 @@ mod theme_tests {
     #[test]
     fn overlay_palette_parses_presets_and_token_overrides() {
         assert_eq!(OverlayPalette::parse("ember"), OverlayPalette::EMBER);
+        assert_eq!(OverlayPalette::parse("sandypascal"), OverlayPalette::SANDYPASCAL);
         assert_eq!(OverlayPalette::parse("paper"), OverlayPalette::PAPER);
         assert_eq!(OverlayPalette::parse("ink"), OverlayPalette::INK);
-        assert_eq!(OverlayPalette::parse("unknown"), OverlayPalette::EMBER);
+        assert_eq!(OverlayPalette::parse("unknown"), OverlayPalette::SANDYPASCAL);
 
         let custom = OverlayPalette::parse("obsidian;accent=#ff5500;bg=#101010;ok=#00ff88");
         assert_eq!(custom.bg, [0x10, 0x10, 0x10]);

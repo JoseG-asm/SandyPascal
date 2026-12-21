@@ -43,6 +43,17 @@ const SRVS: u32 = 6;
 
 /// Tables in our heap, used as a ring: each lasts until its list has run.
 const TABLES: u32 = 96;
+type OutputTables = smallvec::SmallVec<[D3D12_GPU_DESCRIPTOR_HANDLE; 8]>;
+
+#[test]
+fn output_tables_stay_inline_and_keep_order() {
+    let mut t = OutputTables::new();
+    for ptr in 0..u64::from(MOST) {
+        t.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr });
+    }
+    assert!(!t.spilled());
+    assert!(t.iter().map(|h| h.ptr).eq(0..u64::from(MOST)));
+}
 
 /// The constants' 32-bit values (`Constants` in the shader).
 const CONSTANTS: u32 = 16;
@@ -428,7 +439,7 @@ impl Context {
             history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
             history.valid = false;
         }
-        let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
+        let (Some(depth_a), Some(vectors_a)) = (history.depth.as_ref(), history.vectors.as_ref()) else {
             return Err("no copies of the frame before".to_owned());
         };
         let show_b = !history.valid || f.reset;
@@ -485,16 +496,23 @@ impl Context {
             // SAFETY: a live resource.
             unsafe { r.GetDesc() }.Format
         };
-        let mut tables = Vec::with_capacity(count);
+        // Current and history resources are identical for all interpolation phases.
+        let formats = [
+            format_of(f.depth),
+            format_of(f.vectors),
+            format_of(depth_a),
+            format_of(vectors_a),
+        ];
+        let mut tables = OutputTables::new();
         for k in 0..count {
             let slot = (first + k as u32) % TABLES * TABLE;
             let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
             srv(&history.picture, f.format, cpu(0));
             srv(f.picture, f.format, cpu(1));
-            srv(f.depth, format_of(f.depth), cpu(2));
-            srv(f.vectors, format_of(f.vectors), cpu(3));
-            srv(&depth_a, format_of(&depth_a), cpu(4));
-            srv(&vectors_a, format_of(&vectors_a), cpu(5));
+            srv(f.depth, formats[0], cpu(2));
+            srv(f.vectors, formats[1], cpu(3));
+            srv(depth_a, formats[2], cpu(4));
+            srv(vectors_a, formats[3], cpu(5));
             uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(6));
             let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_UINT,
@@ -573,8 +591,8 @@ impl Context {
                 ]);
             };
             copy(f.picture, &history.picture);
-            copy(f.depth, &depth_a);
-            copy(f.vectors, &vectors_a);
+            copy(f.depth, depth_a);
+            copy(f.vectors, vectors_a);
         }
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
@@ -635,7 +653,7 @@ pub(crate) fn interface(
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
-    let mut tables = Vec::with_capacity(outputs.len());
+    let mut tables = OutputTables::new();
     for (k, output) in outputs.iter().enumerate() {
         let slot = (first + k as u32) % TABLES * TABLE;
         let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };

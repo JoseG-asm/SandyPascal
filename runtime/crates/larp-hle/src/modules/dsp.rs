@@ -28,7 +28,7 @@ mod fft;
 
 use convolution::ConvolutionState;
 
-use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
+use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL};
 
 pub(crate) fn wait_until_none(count: &AtomicU32, what: &str) {
     let since = Instant::now();
@@ -65,7 +65,7 @@ fn dsp_sync_mode() -> bool {
     })
 }
 
-const DSP_WORKERS: usize = 3;
+const DSP_WORKERS: usize = 2;
 
 struct DspJob {
     stream: usize,
@@ -122,9 +122,20 @@ fn dsp_workers() -> Option<&'static DspQueue> {
     }).as_deref()
 }
 
+fn dsp_worker_priority() -> i32 {
+    static PRIO: OnceLock<i32> = OnceLock::new();
+    *PRIO.get_or_init(|| match std::env::var("LARP_DSP_PRIORITY").ok().as_deref().map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("time_critical") || s.eq_ignore_ascii_case("tc") || s == "15" => {
+            THREAD_PRIORITY_TIME_CRITICAL
+        }
+        Some(s) => s.parse::<i32>().map(|v| v.clamp(-2, 15)).unwrap_or(THREAD_PRIORITY_HIGHEST),
+        None => THREAD_PRIORITY_HIGHEST,
+    })
+}
+
 fn run_worker(q: &DspQueue, worker: usize) {
     let _audio = super::placement::audio_thread(
-        Some(THREAD_PRIORITY_HIGHEST),
+        Some(dsp_worker_priority()),
         "DSP",
         super::placement::audio_mmcss(),
     );
@@ -147,7 +158,11 @@ fn run_worker(q: &DspQueue, worker: usize) {
             if let Some(conv) = state.as_mut() {
                 let input = std::slice::from_raw_parts(job.input as *const f32, BLOCK_SIZE);
                 let output = std::slice::from_raw_parts_mut(job.output as *mut f32, BLOCK_SIZE);
-                conv.process(input, output, job.gains);
+                if reverb_enabled() {
+                    conv.process(input, output, job.gains);
+                } else {
+                    dry_passthrough(input, output, job.gains);
+                }
             }
             drop(state);
             let mut guard = q.backlog.lock().unwrap_or_else(|e| e.into_inner());
@@ -158,6 +173,7 @@ fn run_worker(q: &DspQueue, worker: usize) {
                 q.ready.notify_one();
             }
         }
+        let queue_us = started.duration_since(job.submitted_at).as_micros() as u64;
         let total_us = job.submitted_at.elapsed().as_micros() as u64;
         if total_us > 4000 {
             static LATE_WARNS: AtomicUsize = AtomicUsize::new(0);
@@ -166,14 +182,14 @@ fn run_worker(q: &DspQueue, worker: usize) {
                 tracing::warn!(
                     worker,
                     latency_us = total_us,
-                    queue_us = started.duration_since(job.submitted_at).as_micros() as u64,
+                    queue_us,
                     count = n + 1,
                     "dsp: async convolution approached 5.33 ms title deadline"
                 );
             }
         }
         if dsp_stats_on() {
-            dsp_stats_record(started.elapsed().as_micros() as u64, true);
+            dsp_stats_record(started.elapsed().as_micros() as u64, queue_us, total_us > 4000, true);
         }
     }
 }
@@ -185,30 +201,53 @@ fn dsp_stats_on() -> bool {
     })
 }
 
-fn dsp_stats_record(us: u64, conv: bool) {
+fn dsp_stats_record(us: u64, queue_us: u64, late: bool, conv: bool) {
     struct Stats {
         last: Instant,
         calls: u64,
         conv_calls: u64,
         us_sum: u64,
         us_max: u64,
+        q_max: u64,
+        late: u64,
     }
     static STATS: OnceLock<Mutex<Stats>> = OnceLock::new();
     let mut s = STATS
-        .get_or_init(|| Mutex::new(Stats { last: Instant::now(), calls: 0, conv_calls: 0, us_sum: 0, us_max: 0 }))
+        .get_or_init(|| {
+            Mutex::new(Stats {
+                last: Instant::now(),
+                calls: 0,
+                conv_calls: 0,
+                us_sum: 0,
+                us_max: 0,
+                q_max: 0,
+                late: 0,
+            })
+        })
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     s.calls += 1;
     s.conv_calls += u64::from(conv);
     s.us_sum += us;
     s.us_max = s.us_max.max(us);
+    s.q_max = s.q_max.max(queue_us);
+    s.late += u64::from(late);
     if s.last.elapsed().as_secs() >= 3 {
+        let (xma_reads, xma_drained, xma_refills, xma_first, xma_heap_busy) =
+            super::audio::take_xma_live_stats();
         tracing::info!(
             calls = s.calls,
             conv_calls = s.conv_calls,
             avg_us = s.us_sum / s.calls.max(1),
             max_us = s.us_max,
+            max_q_us = s.q_max,
+            late = s.late,
             total_ms = format_args!("{:.2}", s.us_sum as f64 / 1000.0),
+            xma_reads,
+            xma_drained,
+            xma_first,
+            xma_heap_busy,
+            xma_refills,
             "audio_stats: dsp"
         );
         s.last = Instant::now();
@@ -216,6 +255,8 @@ fn dsp_stats_record(us: u64, conv: bool) {
         s.conv_calls = 0;
         s.us_sum = 0;
         s.us_max = 0;
+        s.q_max = 0;
+        s.late = 0;
     }
 }
 
@@ -469,6 +510,7 @@ pub extern "system" fn XDspSubmitCommand(
     command: *const Command,
     ticket: *mut u32,
 ) -> HRESULT {
+    super::placement::mark_audio_mixer_thread("dsp");
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
@@ -530,7 +572,7 @@ pub extern "system" fn XDspSubmitCommand(
         }
     }
     if let Some(t0) = t0 {
-        dsp_stats_record(t0.elapsed().as_micros() as u64, ran_conv);
+        dsp_stats_record(t0.elapsed().as_micros() as u64, 0, false, ran_conv);
     }
     status.submitted.store(next, Ordering::Relaxed);
     status.publish(next);

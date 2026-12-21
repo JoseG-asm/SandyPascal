@@ -117,29 +117,39 @@ inline uint16_t sat_u16(int32_t x) { return x > 65535 ? uint16_t(65535) : x < 0 
 
 }  // namespace detail
 
-// IEEE-754 binary16 -> binary32 (exact, preserves signed zero, Inf and NaN payload).
-inline float f16_to_f32(uint16_t h) {
+// IEEE-754 binary16 -> binary32 exact formula (used to populate the 65536-entry LUT).
+inline uint32_t f16_to_f32_bits_exact(uint16_t h) {
     const uint32_t exp = (h >> 10) & 0x1Fu;
     const uint32_t sign = uint32_t(h & 0x8000u) << 16;
     uint32_t mant = h & 0x03FFu;
-    uint32_t bits = 0;
     if (exp >= 1u && exp <= 30u) {
-        bits = sign | ((exp + 112u) << 23) | (mant << 13);
-    } else if (exp == 0) {
-        if (mant == 0) {
-            bits = sign;
-        } else {
-            int e = -14;
-            while ((mant & 0x0400u) == 0) {
-                mant <<= 1;
-                --e;
-            }
-            mant &= 0x03FFu;
-            bits = sign | (uint32_t(e + 127) << 23) | (mant << 13);
-        }
-    } else {
-        bits = mant == 0 ? (sign | 0x7F800000u) : (sign | 0x7FC00000u | (mant << 13));
+        return sign | ((exp + 112u) << 23) | (mant << 13);
     }
+    if (exp == 0) {
+        if (mant == 0) return sign;
+        int e = -14;
+        while ((mant & 0x0400u) == 0) {
+            mant <<= 1;
+            --e;
+        }
+        mant &= 0x03FFu;
+        return sign | (uint32_t(e + 127) << 23) | (mant << 13);
+    }
+    return mant == 0 ? (sign | 0x7F800000u) : (sign | 0x7FC00000u | (mant << 13));
+}
+
+inline const uint32_t* f16_to_f32_lut() {
+    static const auto lut = []() {
+        auto* tbl = new uint32_t[65536];
+        for (uint32_t h = 0; h < 65536u; ++h) tbl[h] = f16_to_f32_bits_exact(uint16_t(h));
+        return tbl;
+    }();
+    return lut;
+}
+
+// IEEE-754 binary16 -> binary32 via exact 65536-entry LUT (zero branches, bit-exact).
+inline float f16_to_f32(uint16_t h) {
+    const uint32_t bits = f16_to_f32_lut()[h];
     float out = 0.0f;
     std::memcpy(&out, &bits, sizeof out);
     return out;
@@ -1030,6 +1040,81 @@ inline bool apply(const Decoded& d, CONTEXT* c, EXCEPTION_RECORD* fault = nullpt
     return true;
 }
 
+namespace ud_prof {
+inline bool enabled() {
+    static const bool on = []() {
+        char v[8]{};
+        size_t n = 0;
+        return getenv_s(&n, v, "SANDY_UD_PROFILE") == 0 && n >= 2 && (v[0] == '1' || v[0] == 'y' || v[0] == 't');
+    }();
+    return on;
+}
+struct Slot {
+    std::atomic<uint64_t> rip{0};
+    std::atomic<uint64_t> hits{0};
+    std::atomic<uint64_t> bytes{0};
+    std::atomic<uint32_t> cat{0};
+};
+inline void record(uint64_t rip, Category cat, const uint8_t* code, uint8_t len) {
+    if (!enabled()) return;
+    static Slot slots[64]{};
+    static std::atomic<uint64_t> total{0};
+    static std::atomic<uint64_t> last_ms{0};
+    uint64_t packed = 0;
+    std::memcpy(&packed, code, len < 8 ? len : 8);
+    const size_t h = size_t((rip * 0x9E3779B97F4A7C15ULL) >> 58) & 63u;
+    for (size_t p = 0; p < 64; ++p) {
+        auto& s = slots[(h + p) & 63u];
+        uint64_t cur = s.rip.load(std::memory_order_relaxed);
+        if (cur == rip) {
+            s.hits.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        if (cur == 0 && s.rip.compare_exchange_strong(cur, rip, std::memory_order_relaxed)) {
+            s.bytes.store(packed, std::memory_order_relaxed);
+            s.cat.store(uint32_t(cat), std::memory_order_relaxed);
+            s.hits.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+    }
+    const uint64_t n = total.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((n & 1023u) == 0u) {
+        const uint64_t now = GetTickCount64();
+        uint64_t prev = last_ms.load(std::memory_order_relaxed);
+        if (now - prev >= 10000u && last_ms.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+            struct Row { uint64_t rip, hits, bytes; uint32_t cat; };
+            Row rows[64]{};
+            int k = 0;
+            uint64_t sum = 0;
+            for (int i = 0; i < 64; ++i) {
+                const uint64_t r = slots[i].rip.load(std::memory_order_relaxed);
+                const uint64_t c = slots[i].hits.exchange(0, std::memory_order_relaxed);
+                if (r && c) {
+                    rows[k++] = {r, c, slots[i].bytes.load(std::memory_order_relaxed), slots[i].cat.load(std::memory_order_relaxed)};
+                    sum += c;
+                }
+            }
+            for (int i = 0; i < k; ++i)
+                for (int j = i + 1; j < k; ++j)
+                    if (rows[j].hits > rows[i].hits) std::swap(rows[i], rows[j]);
+            if (sum > 0) {
+                std::fprintf(stderr, "[avx2-ud-prof] 10s=%llu", static_cast<unsigned long long>(sum));
+                const int lim = k < 6 ? k : 6;
+                for (int i = 0; i < lim; ++i) {
+                    std::fprintf(stderr, " | %p:n=%llu(cat=%u,b=%016llx)",
+                                 reinterpret_cast<void*>(rows[i].rip),
+                                 static_cast<unsigned long long>(rows[i].hits),
+                                 rows[i].cat,
+                                 static_cast<unsigned long long>(rows[i].bytes));
+                }
+                std::fprintf(stderr, "\n");
+                std::fflush(stderr);
+            }
+        }
+    }
+}
+}  // namespace ud_prof
+
 inline LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
     if (info->ExceptionRecord->ExceptionCode != STATUS_ILLEGAL_INSTRUCTION) return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT* c = info->ContextRecord;
@@ -1047,6 +1132,7 @@ inline LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
     if (d.cat == Category::none) return EXCEPTION_CONTINUE_SEARCH;
 
     const uint64_t fault_rip = c->Rip;
+    ud_prof::record(fault_rip, d.cat, code, d.length);
     EXCEPTION_RECORD fault{};
     if (!apply(d, c, &fault)) {
         EXCEPTION_RECORD* r = info->ExceptionRecord;

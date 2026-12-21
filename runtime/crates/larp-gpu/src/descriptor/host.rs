@@ -346,24 +346,29 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
     Some((stride, raw, format.0 as u32))
 }
 
-fn view_stride(view: &View) -> Option<u32> {
+/// One decode supplies both the stride table and the buffer-set decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BufferLayout {
+    stride: u32,
+    kind: u32,
+}
+
+fn buffer_layout(view: &View) -> Option<BufferLayout> {
+    use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
     let (stride, raw, format) = view_elements(view)?;
-    Some(if stride > 0 {
+    let kind = match (stride, raw, format) {
+        (0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62) => VIEW_INTEGER,
+        (0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64) => VIEW_INTEGER | VIEW_SIGNED,
+        _ => 0,
+    };
+    let stride = if stride > 0 {
         stride
     } else if raw {
         1
     } else {
         crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
-    })
-}
-
-fn view_kind(view: &View) -> u32 {
-    use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
-    match view_elements(view) {
-        Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
-        Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
-        _ => 0,
-    }
+    };
+    Some(BufferLayout { stride, kind })
 }
 
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
@@ -1672,8 +1677,9 @@ impl HostHeap {
             }
             _ => {}
         }
-        let stride = view.and_then(view_stride);
-        let kind = view.map_or(0, view_kind);
+        let layout = view.and_then(buffer_layout);
+        let stride = layout.map(|v| v.stride);
+        let kind = layout.map_or(0, |v| v.kind);
         let stride_val = stride.unwrap_or(0) | kind;
         if let Some((_, _, data)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
@@ -2020,6 +2026,7 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
+    #[inline]
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool, refresh: Option<bool>) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
@@ -2063,6 +2070,12 @@ impl HostHeap {
                 }
             }
         }
+        self.resolve_slot(index, handle, by, again, refresh)
+    }
+
+    // Keep matching descriptor reads out of the large view construction frame.
+    fn resolve_slot(&self, index: u32, handle: u64, by: By, again: bool, refresh: Option<bool>) -> Option<View> {
+        let for_draw = by == By::Draw;
         #[cfg(not(feature = "diagnostics"))]
         let mut made = self.made.lock(index);
         // For a draw, the wait is timed only when another thread holds
@@ -4570,5 +4583,26 @@ mod tests {
         assert_eq!(s.take(10), Some(60));
         assert_eq!(s.next, 70);
         assert_eq!(s.take(1), None);
+    }
+
+    #[test]
+    fn buffer_layout_keeps_typed_flags_separate_from_structured_and_raw_strides() {
+        use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+        let mut resource = [0; 14];
+        resource[0] = 1;
+        let mut words = [0; 16];
+        words[1] = 1;
+        words[0] = 42;
+        let layout = |words| buffer_layout(&View::Placed(false, resource, words));
+        assert_eq!(layout(words), Some(BufferLayout { stride: 4, kind: VIEW_INTEGER }));
+        words[0] = 43;
+        assert_eq!(layout(words), Some(BufferLayout { stride: 4, kind: VIEW_INTEGER | VIEW_SIGNED }));
+        words[7] = 24;
+        assert_eq!(layout(words), Some(BufferLayout { stride: 24, kind: 0 }));
+        words[7] = 0;
+        words[8] = 1;
+        assert_eq!(layout(words), Some(BufferLayout { stride: 1, kind: 0 }));
+        resource[0] = 3;
+        assert_eq!(buffer_layout(&View::Placed(false, resource, words)), None);
     }
 }

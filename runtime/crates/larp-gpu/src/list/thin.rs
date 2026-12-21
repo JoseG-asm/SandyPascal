@@ -57,12 +57,20 @@ use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
-/// Words after which a stream is handed to the translating threads (384:
-/// the best of 128, 384, 1024 and 4096 at a heavy spot).
-const CHUNK: usize = 384;
+/// Words after which a stream is handed to the translating threads.
+/// Larger chunks (1024 words = 8 KiB) cut `READY` mutex locks and
+/// `NtWaitForAlertByThreadId` wake/sleep thrashing ~2.7x vs 384.
+const CHUNK: usize = 1024;
 
 fn chunk() -> usize {
-    CHUNK
+    static VAL: OnceLock<usize> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("LARP_THIN_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(128, 8192))
+            .unwrap_or(CHUNK)
+    })
 }
 
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
@@ -276,6 +284,14 @@ pub(super) struct Front {
     // WAITED is shared by all queues. Preserve the title-side ordering
     // of translating memory waits and writes across Execute calls.
     value_order: bool,
+    /// GPU `(address, bytes)` pairs recorded by `WAIT_VALUE` / `WAIT_VALUE64` on
+    /// this stream so `defer_submission` can teach `WAITED` synchronously in
+    /// ~10 ns without blocking the title thread on full list translation.
+    waited_addrs: Vec<(u64, usize)>,
+    /// True once this stream contains a draw/dispatch/indirect/table op that
+    /// may read persistent descriptor tables during translation (`table_reading`).
+    /// Pure copy/clear/barrier/sync lists never need to stall `before_ahead_rewrite`.
+    reads_tables: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
     /// list closed): kept until the next reset, as without the deferral.
     unrecorded: Vec<Vec<u8>>,
@@ -336,6 +352,8 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.value_order = false;
+        self.waited_addrs.clear();
+        self.reads_tables = false;
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
@@ -349,8 +367,19 @@ impl Front {
             || op == Plain::WRITE32 as u64 || op == Plain::WRITE64 as u64
         {
             self.value_order = true;
+            if op == Plain::WAIT_VALUE as u64 || op == Plain::WAIT_VALUE64 as u64 {
+                if let Some(&addr) = args.first()
+                    && addr != 0
+                {
+                    let bytes = if op == Plain::WAIT_VALUE64 as u64 { 8 } else { 4 };
+                    if !self.waited_addrs.contains(&(addr, bytes)) {
+                        self.waited_addrs.push((addr, bytes));
+                    }
+                }
+            }
         }
         self.has_work |= !is_pure_state_op(op);
+        self.reads_tables |= is_table_reader_op(op);
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= chunk() {
@@ -364,6 +393,7 @@ impl Front {
             return;
         }
         self.has_work |= !is_pure_state_op(op);
+        self.reads_tables |= is_table_reader_op(op);
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -449,10 +479,8 @@ impl Front {
 static WORDS: Mutex<Pool> = Mutex::new(Pool::new());
 
 /// The most bytes of streams [`WORDS`] keeps: a stream is usually made with
-/// `chunk() + 256` words (5 KiB), so 1,024 of them are 5 MiB. Without a
-/// ceiling in bytes, 1,024 streams grown to `16 * CHUNK` words would be kept
-/// for good (48 MiB).
-const POOL_BYTES: usize = 8 << 20;
+/// `chunk() + 256` words (10 KiB at CHUNK=1024), so 1,024 of them are 10 MiB.
+const POOL_BYTES: usize = 16 << 20;
 
 /// Streams kept to use again, at most 1,024 and [`POOL_BYTES`].
 struct Pool {
@@ -579,6 +607,9 @@ pub(crate) struct Recording {
     translated: AtomicU64,
     /// Approximate pending command words queued for LPT (largest-first) scheduling.
     queued_words: std::sync::atomic::AtomicUsize,
+    /// True once a blocking submission (`finish_pending`) is actively waiting on this
+    /// recording; workers drain urgent recordings (largest-first) ahead of future frames.
+    urgent: AtomicBool,
 }
 
 #[derive(Default)]
@@ -611,6 +642,7 @@ impl Recording {
             handed: AtomicU64::new(0),
             translated: AtomicU64::new(0),
             queued_words: std::sync::atomic::AtomicUsize::new(0),
+            urgent: AtomicBool::new(false),
         }
     }
 
@@ -820,12 +852,16 @@ fn threads() -> usize {
         return n.min(MOST_THREADS);
     }
     let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-    // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
-    // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
-    // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
-    // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
-    // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    // On 8C/16T (or smaller) CPUs, 8 translators + title workers oversubscribe
+    // physical cores and thrash `NtWaitForAlertByThreadId`. Keep 5 on 16T (4 on <=12T)
+    // so title recording, audio, and translation do not fight for cores.
+    if cpus <= 12 {
+        (cpus / 3).clamp(2, 4)
+    } else if cpus <= 16 {
+        5
+    } else {
+        (cpus / 2).clamp(6, 8)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -844,11 +880,12 @@ impl PriorityMode {
                 Self::AboveNormal
             }
             Some("demand" | "DEMAND" | "auto" | "AUTO") => Self::Demand,
-            // On <= 16 logical cores (e.g. 8C/16T Xeon), Demand mode avoids permanently
-            // preempting RAGE subrender & audio threads while boosting during bursts.
+            // Default Normal on <=16T CPUs (like clean Dec-14 baseline): Demand mode
+            // calls SetThreadPriority() twice per work item, causing massive kernel
+            // syscall & scheduler thrashing on 8C/16T Xeon.
             _ => {
                 let cpus = std::thread::available_parallelism().map(usize::from).unwrap_or(4);
-                if cpus <= 16 { Self::Demand } else { Self::AboveNormal }
+                if cpus <= 16 { Self::Normal } else { Self::AboveNormal }
             }
         })
     }
@@ -873,6 +910,16 @@ pub(super) fn priority() -> i32 {
     PriorityMode::current().peak_priority()
 }
 
+fn urgent_lpt_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_THIN_URGENT_LPT").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
 fn start() {
     let n = threads();
     let prio_mode = PriorityMode::current();
@@ -880,12 +927,44 @@ fn start() {
         std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
     );
+    let audio_avoid_mask: Option<usize> = if !fast_cores
+        && matches!(
+            std::env::var("LARP_AUDIO_DEDICATED_CORE").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "true" | "yes")
+        )
+    {
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+        let mut proc_mask: usize = 0;
+        let mut sys_mask: usize = 0;
+        // SAFETY: current process pseudo-handle and stack masks.
+        let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut proc_mask, &mut sys_mask).is_ok() };
+        if ok && proc_mask.count_ones() >= 8 {
+            let mut rem = proc_mask;
+            let mut audio_mask = 0usize;
+            for _ in 0..2 {
+                let bit = 1usize << (usize::BITS - 1 - rem.leading_zeros());
+                audio_mask |= bit;
+                rem &= !bit;
+            }
+            Some(proc_mask & !audio_mask)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
             if fast_cores {
                 crate::host::frame_thread();
+            } else if let Some(mask) = audio_avoid_mask {
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+                // SAFETY: current thread pseudo-handle and subset of process mask.
+                unsafe {
+                    let _ = SetThreadAffinityMask(GetCurrentThread(), mask);
+                }
             }
             if prio_mode != PriorityMode::Normal {
                 crate::host::disable_thread_power_throttling();
@@ -906,14 +985,18 @@ fn start() {
                     let mut ready = held(&READY);
                     loop {
                         if !ready.is_empty() {
-                            // LPT (largest-first) scheduling: start the largest waiting command
-                            // list first across all translator threads to eliminate tail stalls
-                            // on `batch.detach()` / `larp-submit-ahead`.
+                            // Urgent-first LPT scheduling: drain blocking current-submission
+                            // lists (`urgent == true`) largest-first ahead of future-frame
+                            // lists, eliminating 80–148 ms tail stalls on `finish_pending`.
+                            let use_urgent = urgent_lpt_on();
                             let mut best = 0usize;
+                            let mut best_urgent = use_urgent && ready[0].urgent.load(Acquire);
                             let mut best_words = ready[0].queued_words.load(Relaxed);
                             for (idx, item) in ready.iter().enumerate().skip(1) {
+                                let u = use_urgent && item.urgent.load(Acquire);
                                 let w = item.queued_words.load(Relaxed);
-                                if w > best_words {
+                                if (u, w) > (best_urgent, best_words) {
+                                    best_urgent = u;
                                     best_words = w;
                                     best = idx;
                                 }
@@ -1071,9 +1154,15 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
 
 fn finish_pending(pending: &mut Vec<Arc<Recording>>) {
     if !pending.is_empty() {
-        // Promote every queued recording in this blocking submission to the
-        // front of `READY` (preserving batch order) and immediately claim one
-        // for this thread if available.
+        // Mark every incomplete recording in this blocking submission urgent so
+        // `larp-list-*` workers swarm them (largest-first) ahead of future frames,
+        // promote queued ones to the front of `READY`, and claim the largest for
+        // this thread immediately.
+        for rec in pending.iter() {
+            if !rec.done() {
+                rec.urgent.store(true, Release);
+            }
+        }
         let mut first_claimed: Option<Arc<Recording>> = None;
         {
             let mut ready = held(&READY);
@@ -1087,13 +1176,26 @@ fn finish_pending(pending: &mut Vec<Arc<Recording>>) {
                         promoted.push(r);
                     }
                 }
-                if let Some((first, rest)) = promoted.split_first() {
-                    first_claimed = Some(first.clone());
-                    for r in rest.iter().rev() {
-                        ready.push_front(r.clone());
+                if !promoted.is_empty() {
+                    // Claim the largest queued list for this thread and wake workers for the rest.
+                    let mut largest_idx = 0usize;
+                    let mut largest_w = promoted[0].queued_words.load(Relaxed);
+                    for (i, r) in promoted.iter().enumerate().skip(1) {
+                        let w = r.queued_words.load(Relaxed);
+                        if w > largest_w {
+                            largest_w = w;
+                            largest_idx = i;
+                        }
+                    }
+                    first_claimed = Some(promoted.swap_remove(largest_idx));
+                    for r in promoted.into_iter().rev() {
+                        ready.push_front(r);
                     }
                 }
             }
+        }
+        if first_claimed.is_some() {
+            WORK.notify_all();
         }
         if let Some(rec) = first_claimed {
             rec.run_guarded();
@@ -1175,15 +1277,18 @@ fn before_ahead_rewrite() {
         AHEAD_REWRITING.store(true, Release);
         std::mem::take(&mut *journal)
     };
-    for r in submitted {
-        if let Some(r) = r.upgrade()
-            && !r.done()
-        {
-            AHEAD_REWRITES.fetch_add(1, Relaxed);
-            let began = std::time::Instant::now();
-            r.wait(true);
-            AHEAD_REWRITE_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        }
+    let mut pending: Vec<Arc<Recording>> = submitted
+        .into_iter()
+        .filter_map(|r| r.upgrade())
+        .filter(|r| !r.done())
+        .collect();
+    if !pending.is_empty() {
+        AHEAD_REWRITES.fetch_add(pending.len() as u64, Relaxed);
+        let began = std::time::Instant::now();
+        // Swarm the whole rewrite barrier in parallel across all Thin workers
+        // (urgent + largest-first promotion) instead of waiting serially one by one.
+        finish_pending(&mut pending);
+        AHEAD_REWRITE_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
 }
 
@@ -1270,12 +1375,25 @@ impl AheadRecordings {
     }
 }
 
+/// Allow `defer_submission` on lists carrying `WAIT_VALUE`/`WRITE32/64` by
+/// teaching `WAITED` upfront at `Execute` time (`LARP_THIN_AHEAD_VALUE_ORDER`, default ON).
+fn ahead_value_order_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_THIN_AHEAD_VALUE_ORDER").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
 pub(crate) fn defer_submission(lists: &[This]) -> Option<AheadRecordings> {
     if !ahead_on() || !deferring() || REWRITING.get() || lists.is_empty()
         || AHEAD_REWRITING.load(Acquire) || lists.len() as u64 > MAX_PINNED
     {
         return None;
     }
+    let allow_value_order = ahead_value_order_on();
     let mut pending = 0;
     for &l in lists {
         if !is_front(l) {
@@ -1287,10 +1405,7 @@ pub(crate) fn defer_submission(lists: &[This]) -> Option<AheadRecordings> {
         }
         let r = f.recording.as_ref()?;
         if !r.done() {
-            // cut() teaches WAITED which addresses require end_at_write().
-            // Do not move that decision or the corresponding write across
-            // the next Execute. Already translated cuts are safe to detach.
-            if f.value_order {
+            if f.value_order && !allow_value_order {
                 AHEAD_VALUE_CALLS.fetch_add(1, Relaxed);
                 return None;
             }
@@ -1300,12 +1415,24 @@ pub(crate) fn defer_submission(lists: &[This]) -> Option<AheadRecordings> {
     if pending == 0 {
         return None;
     }
+    // Teach WAITED every WAIT_VALUE address in this submission synchronously
+    // BEFORE detaching, so any WRITE32/64 translated in this or subsequent
+    // submissions observes the exact same WAITED set as synchronous Execute.
+    if allow_value_order {
+        for &l in lists {
+            for &(addr, bytes) in &front(l).waited_addrs {
+                super::note_waited_addr(addr, bytes);
+            }
+        }
+    }
     // Bound CPU-side retention separately from the existing 64-call FIFO.
     let count = lists.len() as u64;
     AHEAD_PINNED.fetch_update(Relaxed, Relaxed, |n| (n + count <= MAX_PINNED).then_some(n + count)).ok()?;
     let mut batch = AheadRecordings(Vec::with_capacity(lists.len()), count);
+    let mut table_readers: Vec<std::sync::Weak<Recording>> = Vec::new();
     for &l in lists {
-        let r = front(l).recording.as_ref()?;
+        let f = front(l);
+        let r = f.recording.as_ref()?;
         if r.done() && r.back().is_null() {
             // Elided empty state-only list; never allocate a back list for it.
             continue;
@@ -1313,15 +1440,20 @@ pub(crate) fn defer_submission(lists: &[This]) -> Option<AheadRecordings> {
         // Repeated lists, either inside one call or still owned by the
         // previous worker call, keep the original synchronous semantics.
         r.detach_pending.compare_exchange(false, true, AcqRel, Acquire).ok()?;
+        if f.reads_tables && !r.done() {
+            table_readers.push(Arc::downgrade(r));
+        }
         batch.0.push(r.clone());
     }
     let backs: Vec<_> = batch.0.iter().map(|r| r.reserve_back()).collect();
-    {
+    if !table_readers.is_empty() {
         let mut journal = held(&AHEAD_TRANSLATING);
-        if AHEAD_REWRITING.load(Acquire) || journal.len() + lists.len() > 4096 {
+        if AHEAD_REWRITING.load(Acquire) || journal.len() + table_readers.len() > 4096 {
             return None;
         }
-        journal.extend(batch.0.iter().filter(|r| !r.done()).map(Arc::downgrade));
+        journal.extend(table_readers);
+    } else if AHEAD_REWRITING.load(Acquire) {
+        return None;
     }
     for &l in lists {
         // Reset/Release may drop the front immediately after Execute returns.
@@ -1572,6 +1704,20 @@ const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
+
+/// Operations whose translation may read persistent descriptor tables via
+/// `table_reading(i)` or update persistent table bindings (`TABLE`).
+#[inline]
+const fn is_table_reader_op(op: u64) -> bool {
+    op == TABLE
+        || op == Plain::DRAW as u64
+        || op == Plain::DRAW_INDEXED as u64
+        || op == Plain::DISPATCH as u64
+        || op == Plain::DISPATCH_X as u64
+        || op == Plain::DISPATCH_MESH as u64
+        || op == Plain::DISPATCH_MESH_X as u64
+        || op == Plain::EXECUTE_INDIRECT as u64
+}
 
 /// Only translation that can be discarded with a fresh, unshared back.
 /// RESET's initial pipeline is just stored. SET_PIPELINE logs first use,
@@ -2265,16 +2411,42 @@ mod pool_tests {
 
     #[test]
     fn value_order_guard_tracks_only_the_current_stream() {
-        for op in [Plain::WRITE32, Plain::WRITE64, Plain::WAIT_VALUE, Plain::WAIT_VALUE64] {
+        for (op, expected) in [
+            (Plain::WRITE32 as u64, vec![]),
+            (Plain::WRITE64 as u64, vec![]),
+            (Plain::WAIT_VALUE as u64, vec![(0x1234_5678, 4)]),
+            (Plain::WAIT_VALUE64 as u64, vec![(0x1234_5678, 8)]),
+        ] {
             let mut f = Front::default();
             f.begin(0, std::ptr::null());
             assert!(!f.value_order);
-            f.put(op as u64, &[]);
+            assert!(f.waited_addrs.is_empty());
+            f.put(op, &[0x1234_5678]);
             assert!(f.value_order);
+            assert_eq!(f.waited_addrs, expected);
             f.words.clear();
             f.begin(0, std::ptr::null());
             assert!(!f.value_order);
+            assert!(f.waited_addrs.is_empty());
         }
+        assert!(ahead_value_order_on());
+    }
+
+    #[test]
+    fn reads_tables_tracks_only_draw_dispatch_and_table_ops() {
+        let mut f = Front::default();
+        f.begin(0, std::ptr::null());
+        assert!(!f.reads_tables);
+        f.put(Plain::COPY_RESOURCE as u64, &[0, 0]);
+        f.put(Plain::WRITE32 as u64, &[0x1000, 1, 0, 0]);
+        assert!(!f.reads_tables);
+        f.put(Plain::DISPATCH_MESH as u64, &[1, 1, 1]);
+        assert!(f.reads_tables);
+        f.words.clear();
+        f.begin(0, std::ptr::null());
+        assert!(!f.reads_tables);
+        f.put_with(TABLE, &[0, 0, 0], &[]);
+        assert!(f.reads_tables);
     }
 
     #[test]

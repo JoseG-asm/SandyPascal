@@ -9,6 +9,10 @@ pub(crate) struct MeshDraw {
     pub(crate) srv: u32,
     pub(crate) group_bytes: u32,
     pub(crate) group_vertices: u32,
+    /// True for depth/shadow-only expanded mesh pipelines (`pixel.is_none()` and no
+    /// raster stages / GS): the raster root signature holds only `m.srv`, so replay
+    /// can skip root/table snapshotting and full `State::bind` completely.
+    pub(crate) trivial_raster: bool,
 }
 
 fn pipeline_root(
@@ -258,6 +262,7 @@ fn expanded_mesh_pipeline_with(
         quad_stage: false,
         card_name: std::sync::OnceLock::new(),
     };
+    let trivial_raster = pixel.is_none() && stages.is_empty() && gs_bytes.is_none();
     Ok(HostPipeline {
         compute: false,
         mesh: true,
@@ -280,6 +285,7 @@ fn expanded_mesh_pipeline_with(
             srv,
             group_bytes: m.bytes_per_group,
             group_vertices: m.vertices_per_group,
+            trivial_raster,
         })),
         name: label.into(),
         state,

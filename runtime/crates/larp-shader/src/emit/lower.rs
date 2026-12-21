@@ -7420,23 +7420,43 @@ impl<'a> Lower<'a> {
         let w_off = self.s.m.i32(layout.lds_written_offset());
         let c_off = (layout.clip_columns != 0).then(|| self.s.m.i32(layout.lds_clip_offset()));
         let mut ok = self.s.m.cmp(c, pred::SGE, packed, zero);
+        let mut corners = [zero; 3];
+        // Bit 0 = vertex wrote SV_Position; bits 1..6 = 5-plane homogeneous clip outcode
+        // (left, right, bottom, top, w <= 0). `written_and == 1` simultaneously proves
+        // all 3 corners wrote SV_Position AND no single plane rejected all 3 corners.
+        let mut written_and = self.s.m.i32(0x3f);
+        let mut clip_and = self.s.m.i32(0x1f);
         for k in 0..3u32 {
             let shift = self.s.m.i32(k * 10);
             let shifted = self.s.m.bin(c, Bin::LShr, packed, shift);
             let index = self.s.m.bin(c, Bin::And, shifted, mask);
+            corners[k as usize] = index;
             let in_bounds = self.s.m.cmp(c, pred::IULT, index, limit);
+            ok = self.s.m.bin(c, Bin::And, ok, in_bounds);
             let safe = self.s.m.select(c, in_bounds, index, zero);
             let w_idx = self.s.m.bin(c, Bin::Add, safe, w_off);
-            let mut written = lds_load(&mut self.s, c, w_idx);
+            let written = lds_load(&mut self.s, c, w_idx);
+            written_and = self.s.m.bin(c, Bin::And, written_and, written);
             if let Some(c_off) = c_off {
                 let c_idx = self.s.m.bin(c, Bin::Add, safe, c_off);
                 let clip_w = lds_load(&mut self.s, c, c_idx);
-                written = self.s.m.bin(c, Bin::And, written, clip_w);
+                clip_and = self.s.m.bin(c, Bin::And, clip_and, clip_w);
             }
-            let written_ok = self.s.m.cmp(c, pred::NE, written, zero);
-            let corner_ok = self.s.m.bin(c, Bin::And, in_bounds, written_ok);
-            ok = self.s.m.bin(c, Bin::And, ok, corner_ok);
         }
+        let one = self.s.m.i32(1);
+        let pos_ok = self.s.m.cmp(c, pred::EQ, written_and, one);
+        ok = self.s.m.bin(c, Bin::And, ok, pos_ok);
+        if c_off.is_some() {
+            let clip_ok = self.s.m.cmp(c, pred::EQ, clip_and, one);
+            ok = self.s.m.bin(c, Bin::And, ok, clip_ok);
+        }
+        // Reject degenerate index triangles (two identical corners -> zero area).
+        let d01 = self.s.m.cmp(c, pred::NE, corners[0], corners[1]);
+        let d12 = self.s.m.cmp(c, pred::NE, corners[1], corners[2]);
+        let d20 = self.s.m.cmp(c, pred::NE, corners[2], corners[0]);
+        let non_deg = self.s.m.bin(c, Bin::And, d01, d12);
+        let non_deg = self.s.m.bin(c, Bin::And, non_deg, d20);
+        ok = self.s.m.bin(c, Bin::And, ok, non_deg);
         let validated = self.s.m.select(c, ok, packed, culled);
         let addr = layout.primitive_at(&mut self.s, c, base, lane);
         write(&mut self.s, c, addr, validated);
@@ -15489,33 +15509,27 @@ impl<'a> Lower<'a> {
             if primitive {
                 return Err("primitive attributes in mesh expansion");
             }
+            if e.target == Target::Position(0) && !stores.is_empty() && stores.len() != 4 {
+                return Err("a partial position export in mesh expansion");
+            }
+            if e.target == Target::Position(1)
+                && layout.clip_columns != 0
+                && stores.len() != usize::from(layout.clip_columns)
+            {
+                return Err("a partial clip distance export in mesh expansion");
+            }
             let index = self.mesh_thread();
-            let vertex = layout.vertex_at(&mut self.s, self.cur, self.expansion_base.unwrap(), index);
-            if e.target == Target::Position(0) && !stores.is_empty() {
-                if stores.len() != 4 {
-                    return Err("a partial position export in mesh expansion");
-                }
-                let w_off = self.s.m.i32(layout.lds_written_offset());
-                let w_idx = self.s.m.bin(self.cur, Bin::Add, index, w_off);
-                let written = self.s.m.i32(1);
-                super::mesh_expand::lds_store(&mut self.s, self.cur, w_idx, written);
-            }
-            if e.target == Target::Position(1) && layout.clip_columns != 0 {
-                if stores.len() != usize::from(layout.clip_columns) {
-                    return Err("a partial clip distance export in mesh expansion");
-                }
-                let c_off = self.s.m.i32(layout.lds_clip_offset());
-                let c_idx = self.s.m.bin(self.cur, Bin::Add, index, c_off);
-                let written = self.s.m.i32(1);
-                super::mesh_expand::lds_store(&mut self.s, self.cur, c_idx, written);
-            }
-            Some((layout, vertex))
+            let base = self.expansion_base.unwrap();
+            Some((layout, base, index))
         } else {
             None
         };
-        let mut expanded_stores: Vec<(u32, V)> = Vec::new();
+        let mut expanded_stores: Vec<(usize, u8, V)> = Vec::new();
+        let mut pos_vals: [Option<(V, Option<V>)>; 4] = [None; 4];
+        let mut clip_vals: [Option<(V, Option<V>)>; 4] = [None; 4];
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
+            let mut float_val = self.floats.get(&value).copied();
             if let Some(high) = half {
                 // An f16 half, declared a 32-bit float on the host.
                 let c = self.cur;
@@ -15527,12 +15541,23 @@ impl<'a> Lower<'a> {
                 let f = self
                     .s
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                float_val = Some(f);
                 x = self.as_int(f);
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
-            if let Some((layout, _)) = expanded {
-                expanded_stores.push((layout.component(el, col), x));
+            if let Some((layout, _, _)) = expanded {
+                if e.target == Target::Position(0) && usize::from(col) < 4 {
+                    pos_vals[usize::from(col)] = Some((x, float_val));
+                } else if e.target == Target::Position(1)
+                    && layout.clip_columns != 0
+                    && usize::from(col) < 4
+                {
+                    clip_vals[usize::from(col)] = Some((x, float_val));
+                }
+                let row = el.row.expect("packed mesh output") as usize;
+                let sub_col = layout.sub_col(el, col);
+                expanded_stores.push((row, sub_col, x));
                 continue;
             }
             let (suffix, x) = match el.comp {
@@ -15568,39 +15593,110 @@ impl<'a> Lower<'a> {
                 self.mesh_wrote(u8::from(primitive));
             }
         }
-        if let Some((_, vertex)) = expanded
-            && !expanded_stores.is_empty()
-        {
-            expanded_stores.sort_unstable_by_key(|&(offset, _)| offset);
-            let mut i = 0;
-            while i < expanded_stores.len() {
-                let base = expanded_stores[i].0;
-                let mut words = [expanded_stores[i].1; 4];
-                let mut count = 1usize;
-                while count < 4
-                    && i + count < expanded_stores.len()
-                    && expanded_stores[i + count].0 == base + (count as u32) * 4
-                {
-                    words[count] = expanded_stores[i + count].1;
-                    count += 1;
-                }
-                let offset = self.s.m.i32(base);
-                let at = self.s.m.bin(self.cur, Bin::Add, vertex, offset);
-                let align = if count == 4 && base.is_multiple_of(16) {
-                    16
-                } else if count == 2 && base.is_multiple_of(8) {
-                    8
-                } else {
-                    4
+        if let Some((layout, base, index)) = expanded {
+            if e.target == Target::Position(0)
+                && let [Some(vx), Some(vy), Some(_), Some(vw)] = pos_vals
+            {
+                let fx = match vx.1 {
+                    Some(f) => f,
+                    None => self.as_float(vx.0),
                 };
-                super::mesh_expand::write_words_aligned(
-                    &mut self.s,
-                    self.cur,
-                    at,
-                    &words[..count],
-                    align,
-                );
-                i += count;
+                let fy = match vy.1 {
+                    Some(f) => f,
+                    None => self.as_float(vy.0),
+                };
+                let fw = match vw.1 {
+                    Some(f) => f,
+                    None => self.as_float(vw.0),
+                };
+                let c = self.cur;
+                let neg_zero = self.s.m.f32((-0.0f32).to_bits());
+                let pos_zero = self.s.m.f32(0.0f32.to_bits());
+                let neg_w = self.s.m.bin(c, Bin::Sub, neg_zero, fw);
+                let c_l = self.s.m.cmp(c, pred::OLT, fx, neg_w);
+                let c_r = self.s.m.cmp(c, pred::OGT, fx, fw);
+                let c_b = self.s.m.cmp(c, pred::OLT, fy, neg_w);
+                let c_t = self.s.m.cmp(c, pred::OGT, fy, fw);
+                let c_w = self.s.m.cmp(c, pred::OLE, fw, pos_zero);
+                let zero = self.s.m.i32(0);
+                let mut code = self.s.m.i32(1);
+                for (cond, bit) in [(c_l, 2u32), (c_r, 4), (c_b, 8), (c_t, 16), (c_w, 32)] {
+                    let b_val = self.s.m.i32(bit);
+                    let add = self.s.m.select(c, cond, b_val, zero);
+                    code = self.s.m.bin(c, Bin::Or, code, add);
+                }
+                let w_off = self.s.m.i32(layout.lds_written_offset());
+                let w_idx = self.s.m.bin(c, Bin::Add, index, w_off);
+                super::mesh_expand::lds_store(&mut self.s, c, w_idx, code);
+            }
+            if e.target == Target::Position(1) && layout.clip_columns != 0 {
+                let mut clip_f = [None; 4];
+                for k in 0..usize::from(layout.clip_columns) {
+                    if let Some((bits, fopt)) = clip_vals[k] {
+                        clip_f[k] = Some(match fopt {
+                            Some(f) => f,
+                            None => self.as_float(bits),
+                        });
+                    }
+                }
+                let c = self.cur;
+                let pos_zero = self.s.m.f32(0.0f32.to_bits());
+                let zero = self.s.m.i32(0);
+                let mut c_code = self.s.m.i32(1);
+                for k in 0..usize::from(layout.clip_columns) {
+                    if let Some(fk) = clip_f[k] {
+                        let neg = self.s.m.cmp(c, pred::OLT, fk, pos_zero);
+                        let b_val = self.s.m.i32(1u32 << (k + 1));
+                        let add = self.s.m.select(c, neg, b_val, zero);
+                        c_code = self.s.m.bin(c, Bin::Or, c_code, add);
+                    }
+                }
+                let c_off = self.s.m.i32(layout.lds_clip_offset());
+                let c_idx = self.s.m.bin(c, Bin::Add, index, c_off);
+                super::mesh_expand::lds_store(&mut self.s, c, c_idx, c_code);
+            }
+            if !expanded_stores.is_empty() {
+                expanded_stores.sort_unstable_by_key(|&(row, sub_col, _)| (row, sub_col));
+                let mut last_row: Option<(usize, V)> = None;
+                let mut i = 0;
+                while i < expanded_stores.len() {
+                    let row = expanded_stores[i].0;
+                    let first_sub_col = expanded_stores[i].1;
+                    let mut words = [expanded_stores[i].2; 4];
+                    let mut count = 1usize;
+                    while count < 4
+                        && i + count < expanded_stores.len()
+                        && expanded_stores[i + count].0 == row
+                        && expanded_stores[i + count].1 == first_sub_col + (count as u8)
+                    {
+                        words[count] = expanded_stores[i + count].2;
+                        count += 1;
+                    }
+                    let v_at = match last_row {
+                        Some((lr, v)) if lr == row => v,
+                        _ => {
+                            let v = layout.row_vertex_at(&mut self.s, self.cur, base, index, row);
+                            last_row = Some((row, v));
+                            v
+                        }
+                    };
+                    let byte_off = u32::from(first_sub_col) * 4;
+                    let at = if byte_off == 0 {
+                        v_at
+                    } else {
+                        let offset = self.s.m.i32(byte_off);
+                        self.s.m.bin(self.cur, Bin::Add, v_at, offset)
+                    };
+                    let align = layout.store_align(row, first_sub_col, count);
+                    super::mesh_expand::write_words_aligned(
+                        &mut self.s,
+                        self.cur,
+                        at,
+                        &words[..count],
+                        align,
+                    );
+                    i += count;
+                }
             }
         }
         self.end_guarded(at, &[]);

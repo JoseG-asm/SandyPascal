@@ -112,6 +112,12 @@ pub(crate) fn busy() -> bool {
     on() && PUSHED.load(SeqCst) != DONE.load(SeqCst)
 }
 
+/// Whether at least one additional call is already waiting behind the call
+/// currently executing on `larp-submit-ahead`.
+pub(crate) fn has_more_queued() -> bool {
+    on() && PUSHED.load(Relaxed) > DONE.load(Relaxed).saturating_add(1)
+}
+
 /// Reason the title thread drained the worker ([`drain`]).
 #[derive(Clone, Copy)]
 pub(crate) enum Drain {

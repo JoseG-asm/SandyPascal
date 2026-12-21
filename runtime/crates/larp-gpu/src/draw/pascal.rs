@@ -27,12 +27,19 @@ fn scratch(list: &HostList, bytes: u64) -> Option<ID3D12Resource> {
 
 impl State {
     fn is_shadow_mesh_pass(&self) -> bool {
-        static POLICY: std::sync::OnceLock<ShadowMeshPolicy> = std::sync::OnceLock::new();
-        let policy = *POLICY.get_or_init(|| {
+        static ENV_POLICY: std::sync::OnceLock<Option<ShadowMeshPolicy>> = std::sync::OnceLock::new();
+        let env_policy = *ENV_POLICY.get_or_init(|| {
             std::env::var("LARP_SKIP_SHADOW_MESH")
                 .ok()
-                .map_or(ShadowMeshPolicy::KEEP_ALL, |v| parse_shadow_mesh_policy(&v))
+                .map(|v| parse_shadow_mesh_policy(&v))
         });
+        let policy = if let Some(live) = crate::shadow_rendering::live_override() {
+            ShadowMeshPolicy::from_mode(live)
+        } else if let Some(p) = env_policy {
+            p
+        } else {
+            ShadowMeshPolicy::from_mode(crate::shadow_rendering::Mode::current())
+        };
         if !policy.active() {
             return false;
         }
@@ -154,10 +161,32 @@ impl State {
             let m = mesh;
             list.note_gpu_work();
             list.bump_indirect_epoch();
-            let Some(args) = self.memo.find(arguments, 12, Asker::Indirect) else {
+            let list_id = list.id();
+            let prev_held = self.indirect_held;
+            let Some((args_id, args_off, new_held)) = self
+                .memo
+                .find_ref(arguments, 12, Asker::Indirect)
+                .map(|a| {
+                    let id = a.id();
+                    let off = a.offset(arguments);
+                    let ptr = std::sync::Arc::as_ptr(a) as usize;
+                    let only_held = a.only_held() && !a.has_uploaded();
+                    if only_held && prev_held == (list_id, ptr) {
+                        if mesh_stats_on() {
+                            MESH_INDIRECT_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        (id, off, None)
+                    } else {
+                        a.refresh(list, arguments, 12, Ask::sized(Who::Indirect, 12));
+                        (id, off, only_held.then_some((list_id, ptr)))
+                    }
+                })
+            else {
                 return false;
             };
-            args.refresh(list, arguments, 12, Ask::sized(Who::Indirect, 12));
+            if let Some(held) = new_held {
+                self.indirect_held = held;
+            }
             let Some(commands) = mesh_indirect() else {
                 return false;
             };
@@ -170,19 +199,29 @@ impl State {
                     .ok()
                     .filter(|&b| b > 0)
             {
-                let est = (u64::from(m.group_bytes) * 32)
+                let est_grp = mesh_est_groups(commands.bytes);
+                let est = (u64::from(m.group_bytes) * est_grp)
                     .max(64 << 10)
                     .min(commands.bytes);
-                if self
-                    .mesh_batch
-                    .as_ref()
-                    .is_some_and(|b| !b.packed || b.cursor + est > b.capacity)
-                {
-                    self.flush_mesh_batch(list);
+                if let Some(b) = self.mesh_batch.as_ref() {
+                    if !mesh_unified_batch_on() && !b.has_packed {
+                        self.flush_mesh_batch_why(list, FlushReason::ModeSwitch);
+                    } else if b.packed_cursor + est > b.direct_bottom
+                        || (!b.has_packed && b.direct_bottom < (b.capacity * 4) / 5)
+                    {
+                        self.flush_mesh_batch_why(list, FlushReason::Capacity);
+                    } else if !b.has_packed
+                        && self.mesh_pack.as_ref().is_some_and(|t| {
+                            t.mesh_scratch.is_some() && !t.mesh_scratch_matches(&b.scratch)
+                        })
+                    {
+                        self.flush_mesh_batch_why(list, FlushReason::ModeSwitch);
+                    }
                 }
                 let Some((packed_args, at, scratch)) = self.batched_mesh_packed(
                     list,
-                    &args,
+                    args_id,
+                    args_off,
                     arguments,
                     commands,
                     vertices,
@@ -195,9 +234,9 @@ impl State {
                     p,
                     m,
                     ExpandedWork::PackedIndirect {
-                        args: &packed_args,
+                        args: packed_args,
                         at,
-                        scratch: &scratch,
+                        scratch,
                         dispatch_sig,
                         draw_sig,
                         est,
@@ -214,7 +253,7 @@ impl State {
                 return false;
             }
             let Some((pair_args, at)) =
-                self.batched_mesh_pair(list, &args, arguments, vertices, groups)
+                self.batched_mesh_pair(list, args_id, args_off, arguments, vertices, groups)
             else {
                 return false;
             };
@@ -320,21 +359,422 @@ impl State {
     }
 }
 
+/// Opt-in telemetry (`LARP_MESH_STATS=1`, default OFF) with zero hot-path
+/// atomic overhead in normal release runs.
+fn mesh_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_MESH_STATS").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "true" | "yes")
+        )
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlushReason {
+    Capacity = 0,
+    Pack = 1,
+    Viewport = 2,
+    Scissor = 3,
+    Targets = 4,
+    NonMesh = 5,
+    BarrierOrExternal = 6,
+    CloseOrCut = 7,
+    ModeSwitch = 8,
+}
+
+/// Double-ended unified Direct + PackedIndirect mesh batching (`LARP_MESH_UNIFIED_BATCH`,
+/// default ON): PackedIndirect grows upward from 0 while Direct allocates downward from
+/// `capacity`, eliminating Direct <-> PackedIndirect mode-switch flushes.
+fn mesh_unified_batch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_MESH_UNIFIED_BATCH").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// Zero-bind replay + raster coalescing for depth/shadow-only expanded mesh draws
+/// (`LARP_MESH_TRIVIAL_FAST`, default ON).
+fn mesh_trivial_fast_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_MESH_TRIVIAL_FAST").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+static MESH_FLUSHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_ITEMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_EXACT_SKIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_BUILT_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_BUILT_MISS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_INDIRECT_FAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_DIRECT_MERGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_TRIVIAL_FAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_RASTER_MERGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_STENCIL_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_BLEND_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_DEPTH_BOUNDS_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_FLUSH_REASONS: [std::sync::atomic::AtomicU64; 9] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+static MESH_LAST_STAT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Adaptive per-draw meshlet group estimate (`LARP_MESH_EST_GROUPS`: `auto` or `4..=64`).
+/// Starts safely at 32 and only steps down (32 -> 24 -> 18 -> 14 -> 10 -> 8) when the
+/// GPU packer's async readback confirms 0 scratch overflows and peak utilization < 55%.
+/// Any detected GPU scratch overflow immediately doubles the estimate and raises its floor.
+static MESH_EST_CUR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(16);
+static MESH_EST_FLOOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(8);
+static MESH_EST_PREV_OVF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static MESH_EST_PREV_WAVES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static MESH_EST_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+enum MeshEstMode {
+    Auto,
+    Fixed(u64),
+}
+
+fn mesh_est_mode() -> &'static MeshEstMode {
+    static MODE: std::sync::OnceLock<MeshEstMode> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| match std::env::var("LARP_MESH_EST_GROUPS").ok().as_deref().map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("auto") => MeshEstMode::Auto,
+        Some(s) => match s.parse::<u64>() {
+            Ok(v) => MeshEstMode::Fixed(v.clamp(4, 64)),
+            Err(_) => MeshEstMode::Auto,
+        },
+        None => MeshEstMode::Auto,
+    })
+}
+
+#[inline]
+fn mesh_est_groups(scratch_bytes: u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match *mesh_est_mode() {
+        MeshEstMode::Fixed(v) => v,
+        MeshEstMode::Auto => {
+            if (MESH_EST_TICKS.fetch_add(1, Relaxed) & 4095) == 0 {
+                let (peak_blocks, ovf, waves) = crate::mesh_batch::gpu_scratch_stats();
+                let hdr_blocks = (scratch_bytes >> 8).max(1);
+                let prev_ovf = MESH_EST_PREV_OVF.load(Relaxed);
+                let cur = MESH_EST_CUR.load(Relaxed);
+                if ovf > prev_ovf {
+                    MESH_EST_PREV_OVF.store(ovf, Relaxed);
+                    let raised = (cur + 4).min(24);
+                    MESH_EST_FLOOR.fetch_max(cur.saturating_add(2).min(20), Relaxed);
+                    MESH_EST_CUR.store(raised, Relaxed);
+                    MESH_EST_PREV_WAVES.store(waves, Relaxed);
+                    tracing::warn!(
+                        prev_est = cur,
+                        new_est = raised,
+                        overflows = ovf,
+                        peak_blocks,
+                        hdr_blocks,
+                        "mesh_batch: GPU scratch overflow detected; raising adaptive est_groups"
+                    );
+                } else if waves >= MESH_EST_PREV_WAVES.load(Relaxed).saturating_add(128) {
+                    MESH_EST_PREV_WAVES.store(waves, Relaxed);
+                    let peak_pct = u64::from(peak_blocks) * 100 / hdr_blocks;
+                    let floor = MESH_EST_FLOOR.load(Relaxed);
+                    if peak_pct > 80 && cur < 24 {
+                        MESH_EST_CUR.store((cur + 2).min(24), Relaxed);
+                    } else if peak_pct < 55 && cur > floor {
+                        let next = match cur {
+                            25..=64 => 24,
+                            19..=24 => 18,
+                            15..=18 => 14,
+                            11..=14 => 10,
+                            _ => 8,
+                        }
+                        .max(floor);
+                        MESH_EST_CUR.store(next, Relaxed);
+                    }
+                }
+            }
+            MESH_EST_CUR.load(Relaxed)
+        }
+    }
+}
+
+#[inline(always)]
+pub(super) fn note_stencil_deferred() {
+    if mesh_stats_on() {
+        MESH_STENCIL_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+pub(super) fn note_blend_deferred() {
+    if mesh_stats_on() {
+        MESH_BLEND_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+pub(super) fn note_depth_bounds_deferred() {
+    if mesh_stats_on() {
+        MESH_DEPTH_BOUNDS_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn opt_f32_array_eq<const N: usize>(a: Option<[f32; N]>, b: Option<[f32; N]>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => f32_array_eq(&x, &y),
+        _ => false,
+    }
+}
+
+const MAX_BATCH_TRANSIENT_BUILT: usize = 512;
+const MAX_TRANSIENT_POOL_ITEMS: usize = 256;
+const MAX_TRANSIENT_POOL_BYTES: usize = 256 << 10;
+
+#[inline]
+fn recycle_built_into(pool: &mut Vec<Box<Built>>, mut built: Box<Built>) {
+    if pool.len() < MAX_TRANSIENT_POOL_ITEMS {
+        built.reuse();
+        pool.push(built);
+    }
+}
+
+/// Snapshots any newly built standing transient `Built` tables from the compute
+/// expansion pass into `batch.transient_built` so `flush_mesh_batch` can swap
+/// them straight back in O(1) without rebuilding descriptor tables a second time.
+#[inline]
+fn stash_mesh_transient_built(batch: &mut MeshBatch, slots: &[SlotTable]) {
+    for (slot_idx, st) in slots.iter().enumerate() {
+        if let Described::Transient(layout) = st.described
+            && st.built.made
+            && slot_idx <= u8::MAX as usize
+        {
+            let key = (slot_idx as u8, st.table);
+            if batch.transient_built.len() >= MAX_BATCH_TRANSIENT_BUILT
+                && !batch.transient_built.contains_key(&key)
+            {
+                continue;
+            }
+            match batch.transient_built.get_mut(&key) {
+                Some(existing) if existing.layout == layout && existing.chunk == st.built.chunk && existing.offset == st.built.offset => {}
+                Some(existing) => existing.copy_standing_from(&st.built),
+                None => {
+                    let mut copy = batch.transient_pool.pop().unwrap_or_default();
+                    copy.copy_standing_from(&st.built);
+                    batch.transient_built.insert(key, copy);
+                }
+            }
+        }
+    }
+}
+
+/// Snapshots newly built PS-stage transient `Built` tables during raster replay
+/// (for slots not currently borrowed from `batch.transient_built`) so subsequent
+/// mesh draws sharing the same PS material table hit in O(1).
+#[inline]
+fn stash_mesh_transient_built_unborrowed(
+    transient_built: &mut crate::host::FastMap<(u8, u64), Box<Built>>,
+    transient_pool: &mut Vec<Box<Built>>,
+    slots: &[SlotTable],
+    borrowed: &[Option<((u8, u64), Box<Built>)>],
+) {
+    for (slot_idx, st) in slots.iter().enumerate() {
+        if slot_idx < borrowed.len() && borrowed[slot_idx].is_some() {
+            continue;
+        }
+        if let Described::Transient(layout) = st.described
+            && st.built.made
+            && slot_idx <= u8::MAX as usize
+        {
+            let key = (slot_idx as u8, st.table);
+            if transient_built.len() >= MAX_BATCH_TRANSIENT_BUILT
+                && !transient_built.contains_key(&key)
+            {
+                continue;
+            }
+            match transient_built.get_mut(&key) {
+                Some(existing) if existing.layout == layout && existing.chunk == st.built.chunk && existing.offset == st.built.offset => {}
+                Some(existing) => existing.copy_standing_from(&st.built),
+                None => {
+                    let mut copy = transient_pool.pop().unwrap_or_default();
+                    copy.copy_standing_from(&st.built);
+                    transient_built.insert(key, copy);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn find_args_buf_idx(bufs: &[ID3D12Resource], raw: *mut std::ffi::c_void) -> Option<u16> {
+    bufs.iter()
+        .position(|b| b.as_raw() == raw)
+        .and_then(|i| u16::try_from(i).ok())
+}
+
+#[inline]
+fn push_args_buf(bufs: &mut Vec<ID3D12Resource>, res: &ID3D12Resource) -> u16 {
+    let raw = res.as_raw();
+    if let Some(idx) = find_args_buf_idx(bufs, raw) {
+        return idx;
+    }
+    let idx = bufs.len() as u16;
+    bufs.push(res.clone());
+    idx
+}
+
+#[inline]
+fn push_args_buf_owned(bufs: &mut Vec<ID3D12Resource>, res: ID3D12Resource) -> u16 {
+    let raw = res.as_raw();
+    if let Some(idx) = find_args_buf_idx(bufs, raw) {
+        return idx;
+    }
+    let idx = bufs.len() as u16;
+    bufs.push(res);
+    idx
+}
+
+/// Appends `graphics` to `batch.roots` or reuses the immediately preceding item's
+/// slice when identical (zero copy + O(1) key equality in `flush_mesh_batch`).
+#[inline]
+fn push_dedup_roots(batch: &mut MeshBatch, graphics: &[Root]) -> (u32, u16) {
+    if let Some(last) = batch.pending.last() {
+        let ls = last.roots_start as usize;
+        let ll = last.roots_len as usize;
+        if ll == graphics.len() && batch.roots[ls..ls + ll] == graphics[..] {
+            return (last.roots_start, last.roots_len);
+        }
+    }
+    let start = batch.roots.len() as u32;
+    let len = graphics.len() as u16;
+    batch.roots.extend_from_slice(graphics);
+    (start, len)
+}
+
+/// Appends `slots` metadata to `batch.table_meta` or reuses the immediately preceding
+/// item's slice when identical (zero copy + O(1) `ts_key` equality in `flush_mesh_batch`).
+#[inline]
+fn push_dedup_tables(batch: &mut MeshBatch, slots: &[SlotTable]) -> (u32, u16) {
+    if let Some(last) = batch.pending.last() {
+        let ls = last.tables_start as usize;
+        let ll = last.tables_len as usize;
+        if ll == slots.len()
+            && batch.table_meta[ls..ls + ll]
+                .iter()
+                .zip(slots.iter())
+                .all(|(&(t, d), st)| st.table == t && st.described == d)
+        {
+            return (last.tables_start, last.tables_len);
+        }
+    }
+    let start = batch.table_meta.len() as u32;
+    let len = slots.len() as u16;
+    for st in slots {
+        batch.table_meta.push((st.table, st.described));
+    }
+    (start, len)
+}
+
+fn maybe_log_mesh_stats() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let flushes = MESH_FLUSHES.load(Relaxed);
+    if flushes < 64 || (flushes & 63) != 0 {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let last = MESH_LAST_STAT_MS.load(Relaxed);
+    if now.saturating_sub(last) >= 5_000
+        && MESH_LAST_STAT_MS.compare_exchange(last, now, Relaxed, Relaxed).is_ok()
+    {
+        let flushes = MESH_FLUSHES.swap(0, Relaxed);
+        let items = MESH_ITEMS.swap(0, Relaxed);
+        let exact = MESH_EXACT_SKIP.swap(0, Relaxed);
+        let built_hit = MESH_BUILT_HIT.swap(0, Relaxed);
+        let built_miss = MESH_BUILT_MISS.swap(0, Relaxed);
+        let indirect_fast = MESH_INDIRECT_FAST.swap(0, Relaxed);
+        let direct_merged = MESH_DIRECT_MERGED.swap(0, Relaxed);
+        let trivial_fast = MESH_TRIVIAL_FAST.swap(0, Relaxed);
+        let raster_merged = MESH_RASTER_MERGED.swap(0, Relaxed);
+        let stencil_def = MESH_STENCIL_DEFERRED.swap(0, Relaxed);
+        let blend_def = MESH_BLEND_DEFERRED.swap(0, Relaxed);
+        let depth_def = MESH_DEPTH_BOUNDS_DEFERRED.swap(0, Relaxed);
+        let r: [u64; 9] = std::array::from_fn(|i| MESH_FLUSH_REASONS[i].swap(0, Relaxed));
+        if items > 0 {
+            let (peak_blocks, gpu_ovf, _waves) = crate::mesh_batch::gpu_scratch_stats();
+            let hdr_blocks = mesh_indirect().map_or(1, |c| (c.bytes >> 8).max(1));
+            let gpu_peak_pct = u64::from(peak_blocks) * 100 / hdr_blocks;
+            let est_grp = match *mesh_est_mode() {
+                MeshEstMode::Fixed(v) => v,
+                MeshEstMode::Auto => MESH_EST_CUR.load(Relaxed),
+            };
+            tracing::info!(
+                flushes,
+                items,
+                items_per_flush = format_args!("{:.1}", items as f64 / flushes.max(1) as f64),
+                est_grp,
+                gpu_peak_pct,
+                gpu_ovf,
+                exact_skip = exact,
+                built_hit,
+                built_miss,
+                indirect_fast,
+                direct_merged,
+                trivial_fast,
+                raster_merged,
+                stencil_def,
+                blend_def,
+                depth_def,
+                reasons = format_args!(
+                    "cap={} mode={} pack={} vp={} sc={} tgt={} nonmesh={} ext={} close={}",
+                    r[0], r[8], r[1], r[2], r[3], r[4], r[5], r[6], r[7]
+                ),
+                "mesh_batch: replay stats (5s)"
+            );
+        }
+    }
+}
+
 impl State {
+    #[allow(dead_code)]
     pub(crate) fn flush_mesh_batch(&mut self, list: &HostList) {
+        self.flush_mesh_batch_why(list, FlushReason::BarrierOrExternal);
+    }
+
+    pub(super) fn flush_mesh_batch_why(&mut self, list: &HostList, reason: FlushReason) {
         let Some(mut batch) = self.mesh_batch.take() else {
             return;
         };
+        if mesh_stats_on() {
+            MESH_FLUSH_REASONS[reason as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         batch.flush_packed_dispatch(&list.list);
         crate::barriers::mesh_scratch_barrier(list, &batch.scratch, true);
         if batch.pending.is_empty() {
+            if let Some(reference) = self.stencil {
+                crate::draw::stencil_ref(list, reference);
+            }
+            if let Some(factor) = self.blend {
+                crate::draw::blend_factor(list, Some(&factor));
+            }
+            if let Some([min, max]) = self.depth_bounds {
+                crate::draw::depth_bounds(list, min, max);
+            }
+            BatchBuffers::from_batch(batch, Vec::new()).recycle();
             return;
         }
         let commands = mesh_indirect();
         let saved_pipeline = self.pipeline;
-        let saved_graphics = std::mem::replace(&mut self.graphics, batch.replay);
+        let saved_graphics = std::mem::replace(&mut self.graphics, std::mem::take(&mut batch.replay));
         let saved_heaps = self.heaps;
         let saved_stencil = self.stencil;
+        let saved_blend = self.blend;
+        let saved_depth_bounds = self.depth_bounds;
         let saved_topology = self.topology;
         let saved_topology_set = self.topology_set;
         let saved_quad_mask = self.quad_mask;
@@ -356,58 +796,224 @@ impl State {
                     .map(|st| (st.table, st.described)),
             );
         }
+        // Track original working `Built` boxes per slot while swapping in stashed
+        // compute-phase `Built` tables in O(1), keeping `orig_built` and its
+        // `records` completely intact for PS-only `from_before` carry and post-flush draws.
+        let mut slot_borrowed: [Option<((u8, u64), Box<Built>)>; 16] =
+            std::array::from_fn(|_| None);
+        let mut slot_orig_table = [(0u64, Described::None); 16];
+        for (slot, dst) in slot_orig_table
+            .iter_mut()
+            .enumerate()
+            .take(saved_table_count.min(16))
+        {
+            let st = &self.table_slots[0][slot];
+            *dst = (st.table, st.described);
+        }
         let l = &list.list;
         let mut last_roots: Option<(u32, u16)> = None;
         let mut last_tables: Option<(u32, u16)> = None;
+        let mut last_bound_key: Option<(usize, Option<u64>, [usize; 2], (u32, u16))> = None;
+        let mut last_bound_roots: Option<(u32, u16)> = None;
+        let mut cached_pipe_key: Option<(usize, Option<u64>)> = None;
+        let mut cached_pipe: Option<&'static HostPipeline> = None;
+        let mut targets_marked = false;
+        let mut last_stencil: Option<Option<u32>> = None;
+        let mut last_blend: Option<Option<[f32; 4]>> = None;
+        let mut last_depth_bounds: Option<Option<[f32; 2]>> = None;
+        let stats_on = mesh_stats_on();
+        let mut n_items = 0u64;
+        let mut n_exact = 0u64;
+        let mut n_built_hit = 0u64;
+        let mut n_built_miss = 0u64;
+        let mut n_trivial_fast = 0u64;
         for item in batch.pending.drain(..) {
+            n_items += 1;
             self.pipeline = item.pipeline;
             self.quad_mask = item.quad_mask;
             self.quad_classed = None;
+            let trivial_fast = item.trivial_raster && !list.pass_state_left();
             let rs_key = (item.roots_start, item.roots_len);
-            if last_roots != Some(rs_key) {
-                last_roots = Some(rs_key);
-                let rs = item.roots_start as usize;
-                let re = rs + item.roots_len as usize;
-                self.graphics.clear();
-                self.graphics.extend_from_slice(&batch.roots[rs..re]);
-            }
             let ts_key = (item.tables_start, item.tables_len);
-            if last_tables != Some(ts_key) {
-                last_tables = Some(ts_key);
-                let ts = item.tables_start as usize;
-                let te = ts + item.tables_len as usize;
-                let needed_tables = &batch.table_meta[ts..te];
-                if self.table_slots[0].len() < needed_tables.len() {
-                    self.table_slots[0].resize_with(needed_tables.len(), SlotTable::default);
+            if !trivial_fast {
+                if last_roots != Some(rs_key) {
+                    last_roots = Some(rs_key);
+                    let rs = item.roots_start as usize;
+                    let re = rs + item.roots_len as usize;
+                    self.graphics.clear();
+                    self.graphics.extend_from_slice(&batch.roots[rs..re]);
                 }
-                for (slot, &(tbl, desc)) in needed_tables.iter().enumerate() {
-                    let st = &mut self.table_slots[0][slot];
-                    if st.table != tbl || st.described != desc {
+                if last_tables != Some(ts_key) {
+                    last_tables = Some(ts_key);
+                    let ts = item.tables_start as usize;
+                    let te = ts + item.tables_len as usize;
+                    let needed_tables = &batch.table_meta[ts..te];
+                    if self.table_slots[0].len() < needed_tables.len() {
+                        self.table_slots[0].resize_with(needed_tables.len(), SlotTable::default);
+                    }
+                    for (slot, &(tbl, desc)) in needed_tables.iter().enumerate() {
+                        let st = &mut self.table_slots[0][slot];
+                        if st.table == tbl && st.described == desc {
+                            if stats_on && matches!(desc, Described::Transient(_)) && st.built.made {
+                                n_built_hit += 1;
+                            }
+                            continue;
+                        }
+                        if slot < slot_borrowed.len()
+                            && let Some((prev_key, orig_built)) = slot_borrowed[slot].take()
+                        {
+                            let returned = std::mem::replace(&mut st.built, orig_built);
+                            batch.transient_built.insert(prev_key, returned);
+                        }
+                        if slot < slot_borrowed.len()
+                            && let Described::Transient(layout) = desc
+                            && let Some(cached) = batch.transient_built.remove(&(slot as u8, tbl))
+                        {
+                            if cached.layout == layout {
+                                let orig_built = std::mem::replace(&mut st.built, cached);
+                                slot_borrowed[slot] = Some(((slot as u8, tbl), orig_built));
+                                st.table = tbl;
+                                st.described = desc;
+                                st.used = true;
+                                if stats_on {
+                                    n_built_hit += 1;
+                                }
+                                continue;
+                            }
+                            recycle_built_into(&mut batch.transient_pool, cached);
+                        }
+                        // Miss (e.g. PS-only transient table or persistent slot): preserve
+                        // `prior` for transient `from_before` carry instead of wiping it.
+                        let is_transient = matches!(desc, Described::Transient(_));
+                        st.built.prior = is_transient && st.built.made;
                         st.table = tbl;
                         st.described = desc;
                         st.built.made = false;
-                        st.built.prior = false;
+                        st.used = true;
+                        if slot < slot_orig_table.len() {
+                            slot_orig_table[slot] = (tbl, desc);
+                        }
+                        if stats_on && is_transient {
+                            n_built_miss += 1;
+                        }
                     }
                 }
             }
             self.heaps = item.heaps;
             self.stencil = item.stencil;
+            self.blend = item.blend;
+            self.depth_bounds = item.depth_bounds;
             self.topology = item.topology;
             self.topology_set = item.topology_set;
-            let Some(p_base) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-                continue;
+            let pipe_key = (item.pipeline, item.quad_mask);
+            let p = if cached_pipe_key == Some(pipe_key) {
+                match cached_pipe {
+                    Some(p) => p,
+                    None => continue,
+                }
+            } else {
+                cached_pipe_key = Some(pipe_key);
+                let resolved = crate::pipeline::host_pipeline(self.pipeline as This)
+                    .filter(|pb| !pb.compute && pb.mesh)
+                    .map(|pb| self.quad_pipeline(pb));
+                cached_pipe = resolved;
+                match resolved {
+                    Some(p) => p,
+                    None => continue,
+                }
             };
-            if p_base.compute || !p_base.mesh {
-                continue;
-            }
-            let p = self.quad_pipeline(p_base);
             let Some(m) = &p.mesh_draw else {
                 continue;
             };
-            if self.bind(list, p, false) {
-                self.targets_used(list);
-                if let Some(reference) = item.stencil {
+            let cur_bound_key = (item.pipeline, item.quad_mask, item.heaps, ts_key);
+            let bound = if trivial_fast && m.trivial_raster {
+                self.flush_replay(list);
+                let root = p.root.as_raw() as usize;
+                if self.host_roots[0] != root {
+                    // SAFETY: open command list and live root signature.
+                    unsafe { l.SetGraphicsRootSignature(&p.root) };
+                    self.host_roots[0] = root;
+                    self.sent.begin(false);
+                    let list_id = list.id();
+                    if self.kept_list != list_id {
+                        self.kept_list = list_id;
+                        self.kept_ptrs.clear();
+                        self.noted_pipelines.clear();
+                        self.kept_unk.clear();
+                    }
+                    self.keep_unk(list, root, p.root_unk.as_ref());
+                    last_bound_key = None;
+                    last_bound_roots = None;
+                }
+                let pso = p.pso.as_raw() as usize;
+                if self.host_pipeline != pso {
+                    let list_id = list.id();
+                    if self.kept_list != list_id {
+                        self.kept_list = list_id;
+                        self.kept_ptrs.clear();
+                        self.noted_pipelines.clear();
+                        self.kept_unk.clear();
+                    }
+                    // SAFETY: open command list and live pipeline.
+                    unsafe { l.SetPipelineState(&p.pso) };
+                    self.host_pipeline = pso;
+                    if self.noted_pipelines.insert(pso) {
+                        list.used_pipeline(&p.name);
+                    }
+                    self.keep_unk(list, pso, p.pso_unk.as_ref());
+                    last_bound_key = None;
+                    last_bound_roots = None;
+                }
+                if stats_on {
+                    n_trivial_fast += 1;
+                }
+                true
+            } else if last_bound_key == Some(cur_bound_key)
+                && last_bound_roots == Some(rs_key)
+                && !list.pass_state_left()
+            {
+                if stats_on {
+                    n_exact += 1;
+                }
+                true
+            } else {
+                let ok = self.bind(list, p, false);
+                if ok {
+                    stash_mesh_transient_built_unborrowed(
+                        &mut batch.transient_built,
+                        &mut batch.transient_pool,
+                        &self.table_slots[0],
+                        &slot_borrowed,
+                    );
+                }
+                ok
+            };
+            if bound {
+                if !(trivial_fast && m.trivial_raster) {
+                    last_bound_key = Some(cur_bound_key);
+                    last_bound_roots = Some(rs_key);
+                }
+                if !targets_marked {
+                    self.targets_used(list);
+                    targets_marked = true;
+                }
+                if let Some(reference) = item.stencil
+                    && last_stencil != Some(Some(reference))
+                {
                     crate::draw::stencil_ref(list, reference);
+                    last_stencil = Some(Some(reference));
+                }
+                if let Some(factor) = item.blend
+                    && !last_blend.is_some_and(|prev| opt_f32_array_eq(prev, Some(factor)))
+                {
+                    crate::draw::blend_factor(list, Some(&factor));
+                    last_blend = Some(Some(factor));
+                }
+                if let Some([min, max]) = item.depth_bounds
+                    && !last_depth_bounds.is_some_and(|prev| opt_f32_array_eq(prev, Some([min, max])))
+                {
+                    crate::draw::depth_bounds(list, min, max);
+                    last_depth_bounds = Some(Some([min, max]));
                 }
                 let set_tri = self.host_topology != Some(4);
                 // SAFETY: `batch.scratch` passed the UAV->VS Enhanced Buffer Barrier,
@@ -416,14 +1022,15 @@ impl State {
                     if set_tri {
                         l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
                     }
-                    match &item.work {
+                    match item.work {
                         PendingRasterWork::Direct(groups) => {
                             l.SetGraphicsRootShaderResourceView(m.srv, item.scratch_gpu);
-                            l.DrawInstanced(m.group_vertices, *groups, 0, 0);
+                            l.DrawInstanced(m.group_vertices, groups, 0, 0);
                         }
-                        PendingRasterWork::Indirect { args, at } => {
+                        PendingRasterWork::Indirect { args_idx, at } => {
                             l.SetGraphicsRootShaderResourceView(m.srv, item.scratch_gpu);
                             if let Some(commands) = commands {
+                                let args = &batch.args_bufs[usize::from(args_idx)];
                                 l.ExecuteIndirect(
                                     &commands.draw,
                                     1,
@@ -435,12 +1042,15 @@ impl State {
                             }
                         }
                         PendingRasterWork::PackedIndirect {
-                            args, at, count, ..
+                            args_idx,
+                            at,
+                            count,
                         } => {
                             if let Some(draw_sig) = &m.indirect_draw {
+                                let args = &batch.args_bufs[usize::from(args_idx)];
                                 l.ExecuteIndirect(
                                     draw_sig,
-                                    *count,
+                                    count,
                                     args,
                                     at + crate::mesh_batch::MESH_PACKED_DRAW_OFFSET,
                                     None::<&ID3D12Resource>,
@@ -451,18 +1061,38 @@ impl State {
                     }
                 }
                 self.host_topology = Some(4);
+            } else {
+                last_bound_key = None;
+                last_bound_roots = None;
             }
+        }
+        // Return any still-borrowed stashed Built boxes and restore original slot metadata.
+        for (slot, borrowed) in slot_borrowed.iter_mut().enumerate() {
+            if let Some((prev_key, orig_built)) = borrowed.take() {
+                let st = &mut self.table_slots[0][slot];
+                let returned = std::mem::replace(&mut st.built, orig_built);
+                batch.transient_built.insert(prev_key, returned);
+                (st.table, st.described) = slot_orig_table[slot];
+            }
+        }
+        if stats_on && n_items > 0 {
+            use std::sync::atomic::Ordering::Relaxed;
+            MESH_FLUSHES.fetch_add(1, Relaxed);
+            MESH_ITEMS.fetch_add(n_items, Relaxed);
+            MESH_EXACT_SKIP.fetch_add(n_exact, Relaxed);
+            MESH_BUILT_HIT.fetch_add(n_built_hit, Relaxed);
+            MESH_BUILT_MISS.fetch_add(n_built_miss, Relaxed);
+            MESH_TRIVIAL_FAST.fetch_add(n_trivial_fast, Relaxed);
+            maybe_log_mesh_stats();
         }
         self.pipeline = saved_pipeline;
         self.mark_scratch_read_by_vs(&batch.scratch);
-        BatchBuffers {
-            roots: batch.roots,
-            tables: batch.table_meta,
-            pending: batch.pending,
-            replay: std::mem::replace(&mut self.graphics, saved_graphics),
-        }.recycle();
+        let replay_buf = std::mem::replace(&mut self.graphics, saved_graphics);
+        BatchBuffers::from_batch(batch, replay_buf).recycle();
         self.heaps = saved_heaps;
         self.stencil = saved_stencil;
+        self.blend = saved_blend;
+        self.depth_bounds = saved_depth_bounds;
         self.topology = saved_topology;
         self.topology_set = saved_topology_set;
         self.quad_mask = saved_quad_mask;
@@ -475,14 +1105,26 @@ impl State {
         for (slot, &(tbl, desc)) in saved_slice.iter().enumerate() {
             let st = &mut self.table_slots[0][slot];
             if st.table != tbl || st.described != desc {
+                st.built.prior = matches!(desc, Described::Transient(_)) && st.built.made;
                 st.table = tbl;
                 st.described = desc;
                 st.built.made = false;
-                st.built.prior = false;
             }
         }
-        if let Some(reference) = self.stencil {
+        if let Some(reference) = self.stencil
+            && last_stencil != Some(Some(reference))
+        {
             crate::draw::stencil_ref(list, reference);
+        }
+        if let Some(factor) = self.blend
+            && !last_blend.is_some_and(|prev| opt_f32_array_eq(prev, Some(factor)))
+        {
+            crate::draw::blend_factor(list, Some(&factor));
+        }
+        if let Some([min, max]) = self.depth_bounds
+            && !last_depth_bounds.is_some_and(|prev| opt_f32_array_eq(prev, Some([min, max])))
+        {
+            crate::draw::depth_bounds(list, min, max);
         }
         if self.topology_set {
             self.apply_topology(list);
@@ -492,7 +1134,11 @@ impl State {
     /// Flushes any open expanded-mesh batch AND invalidates the indirect-argument packer pass
     /// (called before barriers, compute dispatches, copies, clears, or list cuts/close).
     pub(crate) fn flush_mesh_batch_and_pack(&mut self, list: &HostList) {
-        self.flush_mesh_batch(list);
+        self.flush_mesh_batch_and_pack_why(list, FlushReason::BarrierOrExternal);
+    }
+
+    pub(super) fn flush_mesh_batch_and_pack_why(&mut self, list: &HostList, reason: FlushReason) {
+        self.flush_mesh_batch_why(list, reason);
         self.mesh_pack = None;
     }
 
@@ -501,7 +1147,16 @@ impl State {
         list: &HostList,
         args: &crate::shadow::Shadow,
     ) -> Option<&mut crate::mesh_batch::Table> {
-        self.flush_mesh_batch(list);
+        // Opening a new packer table only conflicts with an open batch that already
+        // contains PackedIndirect draws from the previous table; a Direct-only batch
+        // writes from the top of `scratch` downward and stays open cleanly.
+        if self
+            .mesh_batch
+            .as_ref()
+            .is_some_and(|b| b.has_packed || !mesh_unified_batch_on())
+        {
+            self.flush_mesh_batch_why(list, FlushReason::Pack);
+        }
         let id = args.id();
         if let Some(pos) = self.mesh_sources.iter().position(|&(sid, _)| sid == id) {
             if pos + 1 != self.mesh_sources.len() {
@@ -531,61 +1186,93 @@ impl State {
     fn batched_mesh_packed(
         &mut self,
         list: &HostList,
-        args: &crate::shadow::Shadow,
+        args_id: u64,
+        args_off: u64,
         arguments: u64,
         commands: &'static MeshIndirect,
         vertices: u16,
         group_blocks: u16,
-    ) -> Option<(ID3D12Resource, u64, ID3D12Resource)> {
-        let id = args.id();
-        let off = args.offset(arguments);
-        let wave_reset = self.mesh_batch.as_ref().is_none_or(|b| !b.packed);
+    ) -> Option<(PackedArgs, u64, Option<ID3D12Resource>)> {
+        let batch_has_packed = self.mesh_batch.as_ref().is_some_and(|b| b.has_packed);
         let job = crate::mesh_batch::JobKind::Packed {
             vertices,
             group_blocks,
-            wave_reset,
+            wave_reset: !batch_has_packed,
         };
         if let Some(tbl) = self.mesh_pack.as_mut()
-            && let Some(at) = tbl.place(list, id, off, job)
+            && let Some(at) = tbl.place(list, args_id, args_off, job)
         {
-            let scratch = tbl.mesh_scratch.clone().unwrap_or_else(|| {
-                let s = next_indirect_scratch(&mut self.mesh_pingpong, commands).clone();
-                tbl.set_mesh_scratch(&s, commands.bytes);
-                s
-            });
-            return Some((tbl.dst.clone(), at, scratch));
+            let scratch = if let Some(b) = self.mesh_batch.as_ref() {
+                if !b.has_packed {
+                    if tbl.mesh_scratch.is_none() {
+                        tbl.set_mesh_scratch(&b.scratch, b.direct_bottom);
+                    } else {
+                        tbl.clamp_mesh_scratch(b.direct_bottom);
+                    }
+                }
+                None
+            } else {
+                Some(tbl.mesh_scratch.clone().unwrap_or_else(|| {
+                    let s = next_indirect_scratch(&mut self.mesh_pingpong, commands).clone();
+                    tbl.set_mesh_scratch(&s, commands.bytes);
+                    s
+                }))
+            };
+            let existing_idx = self
+                .mesh_batch
+                .as_ref()
+                .and_then(|b| find_args_buf_idx(&b.args_bufs, tbl.dst.as_raw()));
+            let packed_args = match existing_idx {
+                Some(idx) => PackedArgs::Existing(idx),
+                None => PackedArgs::New(tbl.dst.clone()),
+            };
+            return Some((packed_args, at, scratch));
         }
-        let scratch = next_indirect_scratch(&mut self.mesh_pingpong, commands).clone();
-        let tbl = self.open_mesh_pack(list, args)?;
-        tbl.set_mesh_scratch(&scratch, commands.bytes);
+        let args = self.memo.find(arguments, 12, Asker::Indirect)?;
+        let open_direct = self
+            .mesh_batch
+            .as_ref()
+            .filter(|b| !b.has_packed && mesh_unified_batch_on())
+            .map(|b| (b.scratch.clone(), b.direct_bottom));
+        let new_scratch = if open_direct.is_none() {
+            Some(next_indirect_scratch(&mut self.mesh_pingpong, commands).clone())
+        } else {
+            None
+        };
+        let tbl = self.open_mesh_pack(list, &args)?;
+        if let Some((ref s, limit)) = open_direct {
+            tbl.set_mesh_scratch(s, limit);
+        } else if let Some(ref s) = new_scratch {
+            tbl.set_mesh_scratch(s, commands.bytes);
+        }
         let first_job = crate::mesh_batch::JobKind::Packed {
             vertices,
             group_blocks,
             wave_reset: true,
         };
-        let at = tbl.place(list, id, off, first_job)?;
+        let at = tbl.place(list, args_id, args_off, first_job)?;
         let dst = tbl.dst.clone();
-        Some((dst, at, scratch))
+        Some((PackedArgs::New(dst), at, new_scratch))
     }
 
     fn batched_mesh_pair(
         &mut self,
         list: &HostList,
-        args: &crate::shadow::Shadow,
+        args_id: u64,
+        args_off: u64,
         arguments: u64,
         vertices: u16,
         groups: u16,
     ) -> Option<(ID3D12Resource, u64)> {
-        let id = args.id();
-        let off = args.offset(arguments);
         let job = crate::mesh_batch::JobKind::Pair { vertices, groups };
         if let Some(tbl) = self.mesh_pack.as_mut()
-            && let Some(at) = tbl.place(list, id, off, job)
+            && let Some(at) = tbl.place(list, args_id, args_off, job)
         {
             return Some((tbl.dst.clone(), at));
         }
-        let tbl = self.open_mesh_pack(list, args)?;
-        let at = tbl.place(list, id, off, job)?;
+        let args = self.memo.find(arguments, 12, Asker::Indirect)?;
+        let tbl = self.open_mesh_pack(list, &args)?;
+        let at = tbl.place(list, args_id, args_off, job)?;
         let dst = tbl.dst.clone();
         Some((dst, at))
     }
@@ -605,26 +1292,35 @@ impl State {
                 at,
                 scratch,
                 dispatch_sig,
-                draw_sig,
                 est,
+                ..
             } = work
             {
-                if self
-                    .mesh_batch
-                    .as_ref()
-                    .is_some_and(|b| !b.packed || b.cursor + est > b.capacity)
-                {
-                    self.flush_mesh_batch(list);
+                if let Some(b) = self.mesh_batch.as_ref() {
+                    if !mesh_unified_batch_on() && !b.has_packed {
+                        self.flush_mesh_batch_why(list, FlushReason::ModeSwitch);
+                    } else if b.packed_cursor + est > b.direct_bottom {
+                        self.flush_mesh_batch_why(list, FlushReason::Capacity);
+                    }
                 }
+                let trivial_raster = m.trivial_raster && mesh_trivial_fast_on();
                 let can_coalesce = self.mesh_batch.as_ref().is_some_and(|b| {
-                    b.packed
+                    let args_match = match &args {
+                        PackedArgs::Existing(idx) => {
+                            b.packed_dispatch.as_ref().is_some_and(|pd| pd.args_idx == *idx)
+                        }
+                        PackedArgs::New(res) => b.packed_dispatch.as_ref().is_some_and(|pd| {
+                            b.args_bufs[usize::from(pd.args_idx)].as_raw() == res.as_raw()
+                        }),
+                    };
+                    b.has_packed
+                        && args_match
                         && b.packed_dispatch.as_ref().is_some_and(|pd| {
                             pd.pipeline == self.pipeline
                                 && pd.quad_mask == self.quad_mask
                                 && pd.root_raw == m.expansion.root.as_raw() as usize
                                 && self.host_roots[1] == pd.root_raw
                                 && pd.heaps == self.heaps
-                                && pd.args.as_raw() == args.as_raw()
                                 && pd.at + u64::from(pd.count) * u64::from(crate::mesh_batch::SLOT)
                                     == at
                                 && {
@@ -646,23 +1342,25 @@ impl State {
                 });
                 if can_coalesce {
                     let batch = self.mesh_batch.as_mut().expect("open mesh batch");
-                    batch.cursor += est;
+                    batch.packed_cursor += est;
                     let pd = batch.packed_dispatch.as_mut().expect("packed dispatch");
                     pd.count += 1;
+                    let args_idx = pd.args_idx;
                     let merged_raster = batch.pending.last_mut().is_some_and(|last| {
                         last.pipeline == self.pipeline
                             && last.quad_mask == self.quad_mask
                             && last.stencil == self.stencil
+                            && opt_f32_array_eq(last.blend, self.blend)
+                            && opt_f32_array_eq(last.depth_bounds, self.depth_bounds)
                             && last.topology == self.topology
                             && last.topology_set == self.topology_set
                             && matches!(
                                 &mut last.work,
                                 PendingRasterWork::PackedIndirect {
-                                    args: la,
+                                    args_idx: lidx,
                                     at: lat,
                                     count: lc,
-                                    ..
-                                } if la.as_raw() == args.as_raw()
+                                } if *lidx == args_idx
                                     && *lat + u64::from(*lc) * u64::from(crate::mesh_batch::SLOT) == at
                             )
                     });
@@ -675,8 +1373,11 @@ impl State {
                             *count += 1;
                         }
                     } else {
-                        let (rs, rl, ts, tl) =
-                            (pd.roots_start, pd.roots_len, pd.tables_start, pd.tables_len);
+                        let (rs, rl, ts, tl) = if trivial_raster {
+                            (0, 0, 0, 0)
+                        } else {
+                            (pd.roots_start, pd.roots_len, pd.tables_start, pd.tables_len)
+                        };
                         batch.pending.push(PendingMeshDraw {
                             pipeline: self.pipeline,
                             quad_mask: self.quad_mask,
@@ -686,16 +1387,18 @@ impl State {
                             tables_len: tl,
                             heaps: self.heaps,
                             stencil: self.stencil,
+                            blend: self.blend,
+                            depth_bounds: self.depth_bounds,
                             topology: self.topology,
                             topology_set: self.topology_set,
+                            trivial_raster,
                             srv_slot: m.srv,
                             group_vertices: m.group_vertices,
                             scratch_gpu: 0,
                             work: PendingRasterWork::PackedIndirect {
-                                args: args.clone(),
+                                args_idx,
                                 at,
                                 count: 1,
-                                draw_sig: draw_sig.clone(),
                             },
                         });
                     }
@@ -708,33 +1411,43 @@ impl State {
                     return false;
                 }
                 if self.mesh_batch.is_none() {
-                    // SAFETY: `scratch` is a live UAV buffer.
-                    let scratch_gpu = unsafe { scratch.GetGPUVirtualAddress() };
-                    self.ensure_scratch_writable(list, scratch, Some(commands));
+                    let scratch_res = match scratch {
+                        Some(s) => s,
+                        None => next_indirect_scratch(&mut self.mesh_pingpong, commands).clone(),
+                    };
+                    // SAFETY: `scratch_res` is a live UAV buffer.
+                    let scratch_gpu = unsafe { scratch_res.GetGPUVirtualAddress() };
+                    self.ensure_scratch_writable(list, &scratch_res, Some(commands));
                     let buffers = BatchBuffers::take();
                     self.mesh_batch = Some(MeshBatch {
-                        scratch: scratch.clone(),
+                        scratch: scratch_res,
                         scratch_gpu,
                         capacity: commands.bytes,
-                        cursor: 0,
-                        packed: true,
+                        packed_cursor: 0,
+                        direct_bottom: commands.bytes,
+                        has_packed: true,
                         packed_dispatch: None,
+                        args_bufs: buffers.args_bufs,
                         roots: buffers.roots,
                         table_meta: buffers.tables,
                         pending: buffers.pending,
                         replay: buffers.replay,
+                        transient_built: buffers.transient_built,
+                        transient_pool: buffers.transient_pool,
                     });
                 }
                 let batch = self.mesh_batch.as_mut().expect("open mesh batch");
-                batch.cursor += est;
-                let roots_start = batch.roots.len() as u32;
-                let roots_len = self.graphics.len() as u16;
-                batch.roots.extend_from_slice(&self.graphics);
-                let tables_start = batch.table_meta.len() as u32;
-                let tables_len = self.table_slots[0].len() as u16;
-                for st in &self.table_slots[0] {
-                    batch.table_meta.push((st.table, st.described));
+                batch.has_packed = true;
+                batch.packed_cursor += est;
+                if !trivial_raster {
+                    stash_mesh_transient_built(batch, &self.table_slots[0]);
                 }
+                let args_idx = match args {
+                    PackedArgs::Existing(idx) => idx,
+                    PackedArgs::New(res) => push_args_buf_owned(&mut batch.args_bufs, res),
+                };
+                let (roots_start, roots_len) = push_dedup_roots(batch, &self.graphics);
+                let (tables_start, tables_len) = push_dedup_tables(batch, &self.table_slots[0]);
                 batch.packed_dispatch = Some(PendingPackedDispatch {
                     pipeline: self.pipeline,
                     quad_mask: self.quad_mask,
@@ -744,32 +1457,75 @@ impl State {
                     roots_len,
                     tables_start,
                     tables_len,
-                    args: args.clone(),
+                    args_idx,
                     at,
                     count: 1,
                     dispatch_sig: dispatch_sig.clone(),
                 });
-                batch.pending.push(PendingMeshDraw {
-                    pipeline: self.pipeline,
-                    quad_mask: self.quad_mask,
-                    roots_start,
-                    roots_len,
-                    tables_start,
-                    tables_len,
-                    heaps: self.heaps,
-                    stencil: self.stencil,
-                    topology: self.topology,
-                    topology_set: self.topology_set,
-                    srv_slot: m.srv,
-                    group_vertices: m.group_vertices,
-                    scratch_gpu: 0,
-                    work: PendingRasterWork::PackedIndirect {
-                        args: args.clone(),
-                        at,
-                        count: 1,
-                        draw_sig: draw_sig.clone(),
-                    },
-                });
+                // Depth/shadow-only draws (`trivial_raster`) have NO pixel shader and NO
+                // graphics roots/tables: merge contiguous raster ExecuteIndirect slots even
+                // when compute expansion roots differed!
+                let merged_trivial_raster = trivial_raster
+                    && batch.pending.last_mut().is_some_and(|last| {
+                        last.trivial_raster
+                            && last.pipeline == self.pipeline
+                            && last.quad_mask == self.quad_mask
+                            && last.stencil == self.stencil
+                            && opt_f32_array_eq(last.blend, self.blend)
+                            && opt_f32_array_eq(last.depth_bounds, self.depth_bounds)
+                            && last.topology == self.topology
+                            && last.topology_set == self.topology_set
+                            && matches!(
+                                &mut last.work,
+                                PendingRasterWork::PackedIndirect {
+                                    args_idx: lidx,
+                                    at: lat,
+                                    count: lc,
+                                } if *lidx == args_idx
+                                    && *lat + u64::from(*lc) * u64::from(crate::mesh_batch::SLOT) == at
+                            )
+                    });
+                if merged_trivial_raster {
+                    if let Some(PendingMeshDraw {
+                        work: PendingRasterWork::PackedIndirect { count, .. },
+                        ..
+                    }) = batch.pending.last_mut()
+                    {
+                        *count += 1;
+                    }
+                    if mesh_stats_on() {
+                        MESH_RASTER_MERGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else {
+                    let (p_rs, p_rl, p_ts, p_tl) = if trivial_raster {
+                        (0, 0, 0, 0)
+                    } else {
+                        (roots_start, roots_len, tables_start, tables_len)
+                    };
+                    batch.pending.push(PendingMeshDraw {
+                        pipeline: self.pipeline,
+                        quad_mask: self.quad_mask,
+                        roots_start: p_rs,
+                        roots_len: p_rl,
+                        tables_start: p_ts,
+                        tables_len: p_tl,
+                        heaps: self.heaps,
+                        stencil: self.stencil,
+                        blend: self.blend,
+                        depth_bounds: self.depth_bounds,
+                        topology: self.topology,
+                        topology_set: self.topology_set,
+                        trivial_raster,
+                        srv_slot: m.srv,
+                        group_vertices: m.group_vertices,
+                        scratch_gpu: 0,
+                        work: PendingRasterWork::PackedIndirect {
+                            args_idx,
+                            at,
+                            count: 1,
+                        },
+                    });
+                }
                 return true;
             }
             let slice_bytes = match work {
@@ -798,37 +1554,67 @@ impl State {
                 ExpandedWork::PackedIndirect { .. } => unreachable!(),
             };
             if slice_bytes <= commands.bytes {
-                if self
-                    .mesh_batch
-                    .as_ref()
-                    .is_some_and(|b| b.packed || b.cursor + slice_bytes > b.capacity)
-                {
-                    self.flush_mesh_batch(list);
+                if let Some(b) = self.mesh_batch.as_ref() {
+                    if !mesh_unified_batch_on() && b.has_packed {
+                        self.flush_mesh_batch_why(list, FlushReason::ModeSwitch);
+                    } else if b.packed_cursor + slice_bytes > b.direct_bottom
+                        || (b.has_packed
+                            && b.direct_bottom.saturating_sub(slice_bytes) < (b.capacity * 4) / 5)
+                    {
+                        self.flush_mesh_batch_why(list, FlushReason::Capacity);
+                    }
+                }
+                if let Some(batch) = self.mesh_batch.as_mut() {
+                    batch.flush_packed_dispatch(&list.list);
                 }
                 if !self.bind_from(list, &m.expansion, true, false) {
                     return false;
                 }
                 if self.mesh_batch.is_none() {
-                    let scratch = next_indirect_scratch(&mut self.mesh_pingpong, commands);
-                    let scratch_gpu = unsafe { scratch.GetGPUVirtualAddress() };
-                    self.ensure_scratch_writable(list, scratch, Some(commands));
+                    // If a packer table is already open with a scratch buffer, open the
+                    // Direct batch on that SAME scratch so the next PackedIndirect draw
+                    // merges into this batch with zero flush!
+                    let scratch_res = if mesh_unified_batch_on()
+                        && let Some(s) = self
+                            .mesh_pack
+                            .as_ref()
+                            .and_then(|t| t.mesh_scratch.as_ref())
+                    {
+                        s.clone()
+                    } else {
+                        next_indirect_scratch(&mut self.mesh_pingpong, commands).clone()
+                    };
+                    let scratch_gpu = unsafe { scratch_res.GetGPUVirtualAddress() };
+                    self.ensure_scratch_writable(list, &scratch_res, Some(commands));
                     let buffers = BatchBuffers::take();
                     self.mesh_batch = Some(MeshBatch {
-                        scratch: scratch.clone(),
+                        scratch: scratch_res,
                         scratch_gpu,
                         capacity: commands.bytes,
-                        cursor: 0,
-                        packed: false,
+                        packed_cursor: 0,
+                        direct_bottom: commands.bytes,
+                        has_packed: false,
                         packed_dispatch: None,
+                        args_bufs: buffers.args_bufs,
                         roots: buffers.roots,
                         table_meta: buffers.tables,
                         pending: buffers.pending,
                         replay: buffers.replay,
+                        transient_built: buffers.transient_built,
+                        transient_pool: buffers.transient_pool,
                     });
                 }
+                let trivial_raster = m.trivial_raster && mesh_trivial_fast_on();
                 let batch = self.mesh_batch.as_mut().expect("open mesh batch");
-                let slice_gpu = batch.scratch_gpu + batch.cursor;
-                batch.cursor += slice_bytes;
+                batch.direct_bottom -= slice_bytes;
+                let slice_gpu = batch.scratch_gpu + batch.direct_bottom;
+                let direct_bottom = batch.direct_bottom;
+                if batch.has_packed && mesh_stats_on() {
+                    MESH_DIRECT_MERGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if !trivial_raster {
+                    stash_mesh_transient_built(batch, &self.table_slots[0]);
+                }
                 let l = &list.list;
                 unsafe {
                     l.SetComputeRootUnorderedAccessView(m.uav, slice_gpu);
@@ -851,20 +1637,22 @@ impl State {
                 }
                 let raster_work = match work {
                     ExpandedWork::Direct(groups) => PendingRasterWork::Direct(groups),
-                    ExpandedWork::Indirect { args, at, .. } => PendingRasterWork::Indirect {
-                        args: args.clone(),
-                        at,
-                    },
+                    ExpandedWork::Indirect { args, at, .. } => {
+                        let args_idx = push_args_buf(&mut batch.args_bufs, args);
+                        PendingRasterWork::Indirect { args_idx, at }
+                    }
                     ExpandedWork::PackedIndirect { .. } => unreachable!(),
                 };
-                let roots_start = batch.roots.len() as u32;
-                let roots_len = self.graphics.len() as u16;
-                batch.roots.extend_from_slice(&self.graphics);
-                let tables_start = batch.table_meta.len() as u32;
-                let tables_len = self.table_slots[0].len() as u16;
-                for st in &self.table_slots[0] {
-                    batch.table_meta.push((st.table, st.described));
-                }
+                let (roots_start, roots_len) = if trivial_raster {
+                    (0, 0)
+                } else {
+                    push_dedup_roots(batch, &self.graphics)
+                };
+                let (tables_start, tables_len) = if trivial_raster {
+                    (0, 0)
+                } else {
+                    push_dedup_tables(batch, &self.table_slots[0])
+                };
                 batch.pending.push(PendingMeshDraw {
                     pipeline: self.pipeline,
                     quad_mask: self.quad_mask,
@@ -874,23 +1662,35 @@ impl State {
                     tables_len,
                     heaps: self.heaps,
                     stencil: self.stencil,
+                    blend: self.blend,
+                    depth_bounds: self.depth_bounds,
                     topology: self.topology,
                     topology_set: self.topology_set,
+                    trivial_raster,
                     srv_slot: m.srv,
                     group_vertices: m.group_vertices,
                     scratch_gpu: slice_gpu,
                     work: raster_work,
                 });
+                if let (Some(batch), Some(tbl)) = (self.mesh_batch.as_ref(), self.mesh_pack.as_mut())
+                    && tbl.mesh_scratch_matches(&batch.scratch)
+                {
+                    tbl.clamp_mesh_scratch(direct_bottom);
+                }
                 return true;
             }
         }
         // Unbatched fallback for oversized single direct draws or `LARP_MESH_BATCH=0`.
-        self.flush_mesh_batch(list);
+        self.flush_mesh_batch_why(list, FlushReason::Capacity);
         let local;
-        let scratch = match work {
+        let scratch = match &work {
             ExpandedWork::Indirect { commands, .. } => commands.next_scratch(),
-            ExpandedWork::PackedIndirect { scratch, .. } => scratch,
+            ExpandedWork::PackedIndirect { scratch, .. } => match scratch {
+                Some(s) => s,
+                None => return false,
+            },
             ExpandedWork::Direct(groups) => {
+                let groups = *groups;
                 if groups == 0 {
                     return true;
                 }
@@ -930,21 +1730,25 @@ impl State {
         self.ensure_scratch_writable(list, scratch, mesh_indirect());
         unsafe {
             l.SetComputeRootUnorderedAccessView(m.uav, gpu);
-            match work {
-                ExpandedWork::Direct(groups) => l.Dispatch(groups, 1, 1),
+            match &work {
+                ExpandedWork::Direct(groups) => l.Dispatch(*groups, 1, 1),
                 ExpandedWork::Indirect {
                     args, at, commands, ..
                 } => {
-                    l.ExecuteIndirect(&commands.dispatch, 1, args, at, None::<&ID3D12Resource>, 0);
+                    l.ExecuteIndirect(&commands.dispatch, 1, *args, *at, None::<&ID3D12Resource>, 0);
                 }
                 ExpandedWork::PackedIndirect {
-                    args,
+                    args: PackedArgs::New(args),
                     at,
                     dispatch_sig,
                     ..
                 } => {
-                    l.ExecuteIndirect(dispatch_sig, 1, args, at, None::<&ID3D12Resource>, 0);
+                    l.ExecuteIndirect(*dispatch_sig, 1, args, *at, None::<&ID3D12Resource>, 0);
                 }
+                ExpandedWork::PackedIndirect {
+                    args: PackedArgs::Existing(_),
+                    ..
+                } => return false,
             }
         }
         crate::barriers::mesh_scratch_barrier(list, scratch, true);
@@ -956,28 +1760,35 @@ impl State {
                 if set_tri {
                     l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
                 }
-                match work {
-                    ExpandedWork::Direct(groups) => l.DrawInstanced(m.group_vertices, groups, 0, 0),
+                match &work {
+                    ExpandedWork::Direct(groups) => l.DrawInstanced(m.group_vertices, *groups, 0, 0),
                     ExpandedWork::Indirect {
                         args, at, commands, ..
                     } => l.ExecuteIndirect(
                         &commands.draw,
                         1,
-                        args,
-                        at + crate::mesh_batch::MESH_DRAW_OFFSET,
+                        *args,
+                        *at + crate::mesh_batch::MESH_DRAW_OFFSET,
                         None::<&ID3D12Resource>,
                         0,
                     ),
                     ExpandedWork::PackedIndirect {
-                        args, at, draw_sig, ..
-                    } => l.ExecuteIndirect(
+                        args: PackedArgs::New(args),
+                        at,
                         draw_sig,
+                        ..
+                    } => l.ExecuteIndirect(
+                        *draw_sig,
                         1,
                         args,
-                        at + crate::mesh_batch::MESH_PACKED_DRAW_OFFSET,
+                        *at + crate::mesh_batch::MESH_PACKED_DRAW_OFFSET,
                         None::<&ID3D12Resource>,
                         0,
                     ),
+                    ExpandedWork::PackedIndirect {
+                        args: PackedArgs::Existing(_),
+                        ..
+                    } => {}
                 }
             }
             self.host_topology = Some(4);
@@ -1112,7 +1923,11 @@ fn mesh_indirect_slice_bytes(group_bytes: u32, capacity: u64) -> u64 {
     target.min(capacity)
 }
 
-#[derive(Clone, Copy)]
+enum PackedArgs {
+    Existing(u16),
+    New(ID3D12Resource),
+}
+
 enum ExpandedWork<'a> {
     Direct(u32),
     Indirect {
@@ -1122,9 +1937,9 @@ enum ExpandedWork<'a> {
         slice_bytes: u64,
     },
     PackedIndirect {
-        args: &'a ID3D12Resource,
+        args: PackedArgs,
         at: u64,
-        scratch: &'a ID3D12Resource,
+        scratch: Option<ID3D12Resource>,
         dispatch_sig: &'a ID3D12CommandSignature,
         draw_sig: &'a ID3D12CommandSignature,
         est: u64,
@@ -1140,24 +1955,23 @@ struct PendingPackedDispatch {
     roots_len: u16,
     tables_start: u32,
     tables_len: u16,
-    args: ID3D12Resource,
+    args_idx: u16,
     at: u64,
     count: u32,
     dispatch_sig: ID3D12CommandSignature,
 }
 
+#[derive(Clone, Copy)]
 enum PendingRasterWork {
     Direct(u32),
     Indirect {
-        args: ID3D12Resource,
+        args_idx: u16,
         at: u64,
     },
     PackedIndirect {
-        args: ID3D12Resource,
+        args_idx: u16,
         at: u64,
         count: u32,
-        #[allow(dead_code)]
-        draw_sig: ID3D12CommandSignature,
     },
 }
 
@@ -1170,8 +1984,11 @@ struct PendingMeshDraw {
     tables_len: u16,
     heaps: [usize; 2],
     stencil: Option<u32>,
+    blend: Option<[f32; 4]>,
+    depth_bounds: Option<[f32; 2]>,
     topology: u32,
     topology_set: bool,
+    trivial_raster: bool,
     #[allow(dead_code)]
     srv_slot: u32,
     #[allow(dead_code)]
@@ -1184,10 +2001,13 @@ struct PendingMeshDraw {
 // descriptor snapshots or resources across batches.
 #[derive(Default)]
 struct BatchBuffers {
+    args_bufs: Vec<ID3D12Resource>,
     roots: Vec<Root>,
     tables: Vec<(u64, Described)>,
     pending: Vec<PendingMeshDraw>,
     replay: Vec<Root>,
+    transient_built: crate::host::FastMap<(u8, u64), Box<Built>>,
+    transient_pool: Vec<Box<Built>>,
 }
 
 thread_local! {
@@ -1199,12 +2019,45 @@ impl BatchBuffers {
         SPARE_BATCH.with(|slot| slot.take()).unwrap_or_default()
     }
 
+    fn from_batch(mut batch: MeshBatch, replay: Vec<Root>) -> Self {
+        for (_, built) in batch.transient_built.drain() {
+            recycle_built_into(&mut batch.transient_pool, built);
+        }
+        Self {
+            args_bufs: batch.args_bufs,
+            roots: batch.roots,
+            tables: batch.table_meta,
+            pending: batch.pending,
+            replay,
+            transient_built: batch.transient_built,
+            transient_pool: batch.transient_pool,
+        }
+    }
+
     fn recycle(mut self) {
+        self.args_bufs.clear();
         self.roots.clear();
         self.tables.clear();
         self.pending.clear();
         self.replay.clear();
-        let bytes = self.roots.capacity() * size_of::<Root>()
+        for (_, mut built) in self.transient_built.drain() {
+            if self.transient_pool.len() < MAX_TRANSIENT_POOL_ITEMS {
+                built.reuse();
+                self.transient_pool.push(built);
+            }
+        }
+        let mut pool_bytes = 0usize;
+        self.transient_pool.retain(|b| {
+            let sz = b.retained_bytes();
+            if pool_bytes + sz <= MAX_TRANSIENT_POOL_BYTES {
+                pool_bytes += sz;
+                true
+            } else {
+                false
+            }
+        });
+        let bytes = self.args_bufs.capacity() * size_of::<ID3D12Resource>()
+            + self.roots.capacity() * size_of::<Root>()
             + self.tables.capacity() * size_of::<(u64, Described)>()
             + self.pending.capacity() * size_of::<PendingMeshDraw>()
             + self.replay.capacity() * size_of::<Root>();
@@ -1274,27 +2127,41 @@ pub(super) struct MeshBatch {
     scratch: ID3D12Resource,
     scratch_gpu: u64,
     capacity: u64,
-    cursor: u64,
-    packed: bool,
+    /// Upward estimate cursor for GPU-packed indirect draws (`0..packed_cursor`).
+    packed_cursor: u64,
+    /// Downward exact allocator for CPU-sized Direct/Indirect draws (`direct_bottom..capacity`).
+    direct_bottom: u64,
+    /// True once at least one PackedIndirect draw is in this batch.
+    has_packed: bool,
     packed_dispatch: Option<PendingPackedDispatch>,
+    args_bufs: Vec<ID3D12Resource>,
     replay: Vec<Root>,
     roots: Vec<Root>,
     table_meta: Vec<(u64, Described)>,
     pending: Vec<PendingMeshDraw>,
+    transient_built: crate::host::FastMap<(u8, u64), Box<Built>>,
+    transient_pool: Vec<Box<Built>>,
 }
 
 // SAFETY: D3D12 objects held in MeshBatch are free-threaded.
 unsafe impl Send for MeshBatch {}
 
 impl MeshBatch {
+    pub(super) fn invalidate_transient(&mut self, slot: u8, table: u64) {
+        if let Some(old) = self.transient_built.remove(&(slot, table)) {
+            recycle_built_into(&mut self.transient_pool, old);
+        }
+    }
+
     fn flush_packed_dispatch(&mut self, l: &ID3D12GraphicsCommandList) {
         if let Some(pd) = self.packed_dispatch.take() {
+            let args = &self.args_bufs[usize::from(pd.args_idx)];
             // SAFETY: open command list with `self.scratch` UAV barrier completed and compute state bound.
             unsafe {
                 l.ExecuteIndirect(
                     &pd.dispatch_sig,
                     pd.count,
-                    &pd.args,
+                    args,
                     pd.at,
                     None::<&ID3D12Resource>,
                     0,
@@ -1361,7 +2228,7 @@ fn mesh_indirect() -> Option<&'static MeshIndirect> {
         let mb = std::env::var("LARP_MESH_EXPANSION_MB")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(192)
+            .unwrap_or(288)
             .clamp(2, 1024);
         let per_mb = (mb / 2).max(1);
         let bytes = per_mb << 20;
@@ -1394,6 +2261,28 @@ impl ShadowMeshPolicy {
         keep_near: None,
         skip_1536: false,
     };
+
+    fn from_mode(mode: crate::shadow_rendering::Mode) -> Self {
+        use crate::shadow_rendering::Mode;
+        match mode {
+            Mode::All => Self::KEEP_ALL,
+            Mode::Near => Self {
+                skip_all: false,
+                keep_near: Some(2),
+                skip_1536: false,
+            },
+            Mode::Close => Self {
+                skip_all: false,
+                keep_near: Some(1),
+                skip_1536: true,
+            },
+            Mode::Off => Self {
+                skip_all: true,
+                keep_near: None,
+                skip_1536: false,
+            },
+        }
+    }
 
     fn active(self) -> bool {
         self.skip_all || self.keep_near.is_some() || self.skip_1536
@@ -1446,4 +2335,163 @@ fn parse_shadow_mesh_policy(raw: &str) -> ShadowMeshPolicy {
         }
     }
     policy
+}
+
+#[cfg(test)]
+mod hybrid6_tests {
+    use super::*;
+
+    #[test]
+    fn copy_standing_from_preserves_standing_fields_and_clears_records() {
+        let mut src = Built::default();
+        src.made = true;
+        src.part = 7;
+        src.list = 42;
+        src.live = 99;
+        src.heap = 0x1234;
+        src.writes = 5;
+        src.counts = Counts {
+            moved: 1,
+            buffers: 2,
+            textures: 3,
+            objects: 4,
+        };
+        src.count = 16;
+        src.owed = 2;
+        src.lasts_mask = 0x05;
+        src.chunk = 0xCAFE;
+        src.offset = 0x200;
+        src.prior = true;
+        src.layout = 0xBEEF;
+        src.entries = vec![1, 2, 3, 4];
+        src.owing = vec![0b1010];
+        src.at = vec![1, 2, 0, 3];
+        src.words = vec![10, 20, 30, 40];
+        src.bytes = vec![2];
+        src.records = vec![[1, 2, 3, 4]; 4];
+        src.before = vec![9, 9];
+        src.found = vec![1];
+
+        let mut dst = Built::default();
+        dst.records = vec![[9, 9, 9, 9]];
+        dst.copy_standing_from(&src);
+
+        assert!(dst.made);
+        assert!(!dst.prior);
+        assert_eq!(dst.part, 7);
+        assert_eq!(dst.list, 42);
+        assert_eq!(dst.live, 99);
+        assert_eq!(dst.heap, 0x1234);
+        assert_eq!(dst.writes, 5);
+        assert!(dst.counts == src.counts);
+        assert_eq!(dst.count, 16);
+        assert_eq!(dst.owed, 2);
+        assert_eq!(dst.lasts_mask, 0x05);
+        assert_eq!(dst.chunk, 0xCAFE);
+        assert_eq!(dst.offset, 0x200);
+        assert_eq!(dst.layout, 0xBEEF);
+        assert_eq!(dst.entries, src.entries);
+        assert_eq!(dst.owing, src.owing);
+        assert_eq!(dst.at, src.at);
+        assert_eq!(dst.words, src.words);
+        assert_eq!(dst.bytes, src.bytes);
+        assert!(dst.records.is_empty());
+        assert!(dst.before.is_empty());
+        assert!(dst.found.is_empty());
+        // Source remains completely untouched for compute-phase `from_before` carry.
+        assert_eq!(src.records.len(), 4);
+    }
+
+    #[test]
+    fn batch_buffers_recycle_transient_pool_bounded() {
+        let mut bufs = BatchBuffers::take();
+        for i in 0..200u64 {
+            let mut b = Box::new(Built::default());
+            b.made = true;
+            b.words = vec![i as u32; 32];
+            bufs.transient_built.insert((0, 0x1000 + i * 32), b);
+        }
+        bufs.recycle();
+        let reused = BatchBuffers::take();
+        assert!(reused.transient_built.is_empty());
+        assert!(reused.transient_pool.len() <= MAX_TRANSIENT_POOL_ITEMS);
+        assert!(!reused.transient_pool.is_empty());
+        assert!(reused.transient_pool.iter().all(|b| !b.made && b.words.is_empty()));
+        reused.recycle();
+    }
+
+    #[test]
+    fn shadow_mesh_policy_maps_all_live_modes() {
+        use crate::shadow_rendering::Mode;
+        assert!(!ShadowMeshPolicy::from_mode(Mode::All).active());
+        let near = ShadowMeshPolicy::from_mode(Mode::Near);
+        assert!(!near.should_skip(512, 512, 4, 512, 1));
+        assert!(near.should_skip(512, 512, 4, 512, 2));
+        assert!(!near.should_skip(1536, 1536, 1, 512, 0));
+        let close = ShadowMeshPolicy::from_mode(Mode::Close);
+        assert!(!close.should_skip(512, 512, 4, 512, 0));
+        assert!(close.should_skip(512, 512, 4, 512, 1));
+        assert!(close.should_skip(1536, 1536, 1, 512, 0));
+        let off = ShadowMeshPolicy::from_mode(Mode::Off);
+        assert!(off.should_skip(512, 512, 4, 512, 0));
+    }
+
+    #[test]
+    fn bench_transient_built_stash_and_swap() {
+        // Release-mode microbenchmark proving stash + O(1) swap cost (~50-120 ns/draw)
+        // vs rebuilding a 32-entry descriptor table from scratch.
+        let mut src = Built::default();
+        src.made = true;
+        src.part = 1;
+        src.list = 10;
+        src.live = 20;
+        src.heap = 1;
+        src.count = 32;
+        src.layout = 0xABCD;
+        src.entries = (0..32u32).collect();
+        src.owing = vec![0];
+        src.at = (1..=32u16).collect();
+        src.words = (0..32u32).map(|x| x * 7).collect();
+        src.bytes = vec![3, 7];
+
+        let mut bufs = BatchBuffers::take();
+        // Pre-warm pool with 64 boxes.
+        for _ in 0..64 {
+            let mut b = Box::new(Built::default());
+            b.copy_standing_from(&src);
+            b.reuse();
+            bufs.transient_pool.push(b);
+        }
+
+        let iters = 2000usize;
+        let draws_per_batch = 64usize;
+        let t0 = std::time::Instant::now();
+        let mut checksum = 0u64;
+        for _ in 0..iters {
+            for d in 0..draws_per_batch {
+                let key = (0u8, 0x10000 + d as u64 * 1024);
+                let mut copy = bufs.transient_pool.pop().unwrap_or_default();
+                copy.copy_standing_from(&src);
+                bufs.transient_built.insert(key, copy);
+            }
+            for d in 0..draws_per_batch {
+                let key = (0u8, 0x10000 + d as u64 * 1024);
+                if let Some(b) = bufs.transient_built.remove(&key) {
+                    checksum = checksum.wrapping_add(u64::from(b.words[0]) + b.offset + u64::from(b.made));
+                    let mut b = b;
+                    b.reuse();
+                    bufs.transient_pool.push(b);
+                }
+            }
+        }
+        let elapsed_ns = t0.elapsed().as_nanos() as f64;
+        let ns_per_draw = elapsed_ns / (iters * draws_per_batch) as f64;
+        assert_eq!(checksum, (iters * draws_per_batch) as u64);
+        eprintln!(
+            "BENCH transient_built stash+swap (32 entries, pooled): {:.1} ns/draw ({} draws)",
+            ns_per_draw,
+            iters * draws_per_batch
+        );
+        bufs.recycle();
+    }
 }

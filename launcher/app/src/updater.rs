@@ -24,17 +24,17 @@ pub fn check_latest() -> Result<Value, String> {
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("РќРµ СѓРґР°Р»РѕСЃСЊ РїСЂРѕРІРµСЂРёС‚СЊ РѕР±РЅРѕРІР»РµРЅРёСЏ: {e}"))?;
+        .map_err(|e| format!("Не удалось проверить обновления: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(if err.is_empty() {
-            "GitHub API РЅРµРґРѕСЃС‚СѓРїРµРЅ".to_owned()
+            "GitHub API недоступен".to_owned()
         } else {
-            format!("РћС€РёР±РєР° РїСЂРѕРІРµСЂРєРё РѕР±РЅРѕРІР»РµРЅРёР№: {err}")
+            format!("Ошибка проверки обновлений: {err}")
         });
     }
     let data: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("РќРµРєРѕСЂСЂРµРєС‚РЅС‹Р№ РѕС‚РІРµС‚ GitHub API: {e}"))?;
+        .map_err(|e| format!("Некорректный ответ GitHub API: {e}"))?;
     let tag = data["tag_name"].as_str().unwrap_or("").to_owned();
     let html_url = data["html_url"].as_str().unwrap_or("").to_owned();
     let notes = data["body"].as_str().unwrap_or("").to_owned();
@@ -89,19 +89,19 @@ fn find_payload_root(dir: &Path) -> Option<PathBuf> {
 
 pub fn install_latest(paths: &Paths) -> Result<Value, String> {
     if !find_pids("vodka.exe").is_empty() {
-        return Err("РЎРЅР°С‡Р°Р»Р° Р·Р°РєСЂРѕР№С‚Рµ РёРіСЂСѓ (vodka.exe), С‡С‚РѕР±С‹ СѓСЃС‚Р°РЅРѕРІРёС‚СЊ РѕР±РЅРѕРІР»РµРЅРёРµ.".into());
+        return Err("Сначала закройте игру (vodka.exe), чтобы установить обновление.".into());
     }
     let info = check_latest()?;
     if info["has_update"] != true {
-        return Ok(json!({ "updated": false, "message": "РЈ РІР°СЃ СѓР¶Рµ СѓСЃС‚Р°РЅРѕРІР»РµРЅР° РїРѕСЃР»РµРґРЅСЏСЏ РІРµСЂСЃРёСЏ." }));
+        return Ok(json!({ "updated": false, "message": "У вас уже установлена последняя версия." }));
     }
     let asset = info
         .get("asset")
         .and_then(|v| v.as_object())
-        .ok_or("Р’ СЂРµР»РёР·Рµ РЅРµ РЅР°Р№РґРµРЅ ZIP-Р°СЂС…РёРІ РґР»СЏ Р°РІС‚РѕРѕР±РЅРѕРІР»РµРЅРёСЏ. РћС‚РєСЂРѕР№С‚Рµ СЃС‚СЂР°РЅРёС†Сѓ СЂРµР»РёР·Р° РІСЂСѓС‡РЅСѓСЋ.")?;
+        .ok_or("В релизе не найден ZIP-архив для автообновления. Откройте страницу релиза вручную.")?;
     let url = asset["url"].as_str().unwrap_or("");
     if !url.starts_with(ALLOWED_PREFIX) {
-        return Err("РќРµРґРѕРїСѓСЃС‚РёРјС‹Р№ URL РѕР±РЅРѕРІР»РµРЅРёСЏ.".into());
+        return Err("Недопустимый URL обновления.".into());
     }
 
     let digest = asset.get("digest").and_then(Value::as_str)
@@ -129,16 +129,16 @@ pub fn install_latest(paths: &Paths) -> Result<Value, String> {
         .args(["-NoProfile", "-NonInteractive", "-Command", &dl_script])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("РћС€РёР±РєР° Р·Р°РіСЂСѓР·РєРё РѕР±РЅРѕРІР»РµРЅРёСЏ: {e}"))?;
+        .map_err(|e| format!("Ошибка загрузки обновления: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "РќРµ СѓРґР°Р»РѕСЃСЊ СЃРєР°С‡Р°С‚СЊ/СЂР°СЃРїР°РєРѕРІР°С‚СЊ РѕР±РЅРѕРІР»РµРЅРёРµ: {}",
+            "Не удалось скачать/распаковать обновление: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
 
     let src_root = find_payload_root(&stage_dir)
-        .ok_or("Р’ Р°СЂС…РёРІРµ РЅРµ РЅР°Р№РґРµРЅС‹ SandyPascal.exe РёР»Рё runtime.")?;
+        .ok_or("В архиве не найдены SandyPascal.exe или runtime.")?;
     let dst_root = paths.game_root.clone();
     // Pass paths via Unicode environment variables, never interpolated shell commands.
     let apply = r#"$ErrorActionPreference='Stop'
@@ -154,12 +154,12 @@ pub fn install_latest(paths: &Paths) -> Result<Value, String> {
         .env("SP_DEST", &dst_root)
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn()
-        .map_err(|e| format!("РќРµ СѓРґР°Р»РѕСЃСЊ Р·Р°РїСѓСЃС‚РёС‚СЊ СѓСЃС‚Р°РЅРѕРІС‰РёРє РѕР±РЅРѕРІР»РµРЅРёСЏ: {e}"))?;
+        .map_err(|e| format!("Не удалось запустить установщик обновления: {e}"))?;
 
     Ok(json!({
         "updated": true,
         "restart": true,
         "version": info["latest"],
-        "message": "РћР±РЅРѕРІР»РµРЅРёРµ СЃРєР°С‡Р°РЅРѕ. Р›Р°СѓРЅС‡РµСЂ РїРµСЂРµР·Р°РїСѓСЃС‚РёС‚СЃСЏ РґР»СЏ СѓСЃС‚Р°РЅРѕРІРєРё."
+        "message": "Обновление скачано. Лаунчер перезапустится для установки."
     }))
 }

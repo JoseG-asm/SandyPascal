@@ -13,16 +13,17 @@
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 use windows::core::s;
 
 use crate::host::{HostList, host};
 
-pub(crate) const JOBS: u32 = 256;
+pub(crate) const JOBS: u32 = 512;
 pub(crate) const TABLE_BYTES: u64 = 16 + 16 * JOBS as u64;
 pub(crate) const SLOT: u32 = 48;
 pub(crate) const MESH_DRAW_OFFSET: u64 = 16;
 pub(crate) const MESH_PACKED_DRAW_OFFSET: u64 = 24;
-pub(crate) const SOURCES: usize = 8;
+pub(crate) const SOURCES: usize = 12;
 
 const SOURCE: &str = r#"
 StructuredBuffer<uint> src0 : register(t0);
@@ -33,15 +34,20 @@ StructuredBuffer<uint> src4 : register(t4);
 StructuredBuffer<uint> src5 : register(t5);
 StructuredBuffer<uint> src6 : register(t6);
 StructuredBuffer<uint> src7 : register(t7);
+StructuredBuffer<uint> src8 : register(t8);
+StructuredBuffer<uint> src9 : register(t9);
+StructuredBuffer<uint> src10 : register(t10);
+StructuredBuffer<uint> src11 : register(t11);
 // Header (4 dwords): job count, mesh scratch GPU VA lo/hi, mesh scratch capacity in 256B blocks.
 // Per job (4 dwords):
 //   w0: source (0..3), kind (4..7: 11=MeshPair, 12=MeshPacked), words (8..11), wave_reset/times (16..31)
 //   w1: src byte offset
 //   w2: dst byte offset (relative to dst_args base)
 //   w3: vertices_per_group (0..15) | groups_or_blocks (16..31)
-StructuredBuffer<uint> jobs : register(t8);
+StructuredBuffer<uint> jobs : register(t12);
 RWStructuredBuffer<uint> dst_args : register(u0);
 RWStructuredBuffer<uint> budget : register(u1);
+RWStructuredBuffer<uint> stats : register(u2);
 
 static const uint BUDGET = 1u << 27;
 #if defined(PASCAL_SHORT)
@@ -49,17 +55,18 @@ static const uint BUDGET = 1u << 27;
 #endif
 #if defined(PASCAL_PREFIX)
 #define TILE 8
-#define TILES (256 / TILE)
+#define TILES (512 / TILE)
 groupshared uint partial_costs[TILES], tails[TILES];
 groupshared uint prior, replay;
 #elif defined(PASCAL_SEGMENTS)
 groupshared uint partial_cost[32];
 #endif
-groupshared uint costs[256];
-groupshared uint fits[256];
-groupshared uint mesh_need_blocks[256];
-groupshared uint mesh_offset_blocks[256];
-groupshared uint mesh_wave_reset[256];
+groupshared uint costs[512];
+groupshared uint fits[512];
+groupshared uint mesh_need_blocks[512];
+groupshared uint mesh_offset_blocks[512];
+groupshared uint mesh_wave_reset[512];
+groupshared uint wave_peak, wave_ovf;
 
 uint load_word(uint source, uint word_idx) {
     switch (source) {
@@ -70,11 +77,15 @@ uint load_word(uint source, uint word_idx) {
     case 4: return src4[word_idx];
     case 5: return src5[word_idx];
     case 6: return src6[word_idx];
-    default: return src7[word_idx];
+    case 7: return src7[word_idx];
+    case 8: return src8[word_idx];
+    case 9: return src9[word_idx];
+    case 10: return src10[word_idx];
+    default: return src11[word_idx];
     }
 }
 
-[numthreads(256, 1, 1)]
+[numthreads(512, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint count = jobs[0];
     uint hdr_lo = jobs[1];
@@ -123,21 +134,26 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     costs[gi] = cost;
     mesh_need_blocks[gi] = need_blocks;
     mesh_wave_reset[gi] = wave_reset;
+    if (gi == 0u) {
+        wave_peak = 0u;
+        wave_ovf = 0u;
+    }
     GroupMemoryBarrierWithGroupSync();
 
     uint first = id.x - gi;
-    uint n = count > first ? min(256u, count - first) : 0u;
+    uint n = count > first ? min(512u, count - first) : 0u;
 #ifdef PASCAL_PREFIX
     // Local speculative offsets: one lane for each consecutive tile.
     // Prefix bit 31 means a reset was already seen. The low 31 bits
-    // cannot wrap: 256 * 0x7fffff < 2^31. Any clipped request is
-    // either rejected or handled in the exact replay below. No warp
-    // ordering assumptions, all synchronizations are unconditional.
-    // Table size is determined at execution, after recording Dispatch.
+    // cannot wrap: 512 * 0x3fffff < 2^31 (0x3fffff blocks = 1 GiB).
+    // Any clipped request is either rejected or handled in the exact
+    // replay below. No warp ordering assumptions, all synchronizations
+    // are unconditional. Table size is determined at execution, after
+    // recording Dispatch.
     bool small = n <= 8u;
     if (gi == 0u) {
         prior = 0u;
-        replay = uint(small || hdr_blocks >= 0x7fffffu);
+        replay = uint(small || hdr_blocks >= 0x3fffffu);
     }
     if (!small && gi < TILES) {
         uint partial = 0u, cursor = 0u;
@@ -146,7 +162,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             partial += costs[k];
             if (mesh_wave_reset[k] != 0u) cursor = 0x80000000u;
             mesh_offset_blocks[k] = cursor;
-            cursor += min(mesh_need_blocks[k], 0x7fffffu);
+            cursor += min(mesh_need_blocks[k], 0x3fffffu);
         }
         partial_costs[gi] = partial;
         tails[gi] = cursor;
@@ -160,7 +176,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (small) {
             [unroll] for (uint i = 0; i < 8; ++i) total_cost += costs[i];
         } else {
-            [unroll] for (uint i = 0; i < TILES; ++i) total_cost += partial_costs[i];
+            [loop] for (uint i = 0; i < TILES; ++i) total_cost += partial_costs[i];
         }
         uint before;
         InterlockedAdd(budget[0], min(total_cost, BUDGET), before);
@@ -182,7 +198,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
         }
 #else
-        [unroll] for (uint i = 0; i < TILES - 1; ++i) {
+        [loop] for (uint i = 0; i < TILES - 1; ++i) {
             uint t = tails[i];
             uint next = (t >= 0x80000000u) ? (t & 0x7fffffffu) : cursor + t;
             if (i < gi / TILE) cursor = next;
@@ -200,26 +216,39 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint before = prior;
         [loop] for (uint k = 0u; k < n; ++k) {
             uint c = costs[k];
-            bool ok = c == 0u || (before < BUDGET && c <= BUDGET - before);
-            if (ok) before += c;
+            bool ok_budget = c == 0u || (before < BUDGET && c <= BUDGET - before);
+            if (ok_budget) before += c;
             if (mesh_wave_reset[k] != 0u) cursor = 0u;
             uint nb = mesh_need_blocks[k];
-            ok = ok && nb <= hdr_blocks - cursor;
+            bool ok_scratch = nb <= hdr_blocks - cursor;
+            if (ok_budget && !ok_scratch) wave_ovf += 1u;
+            bool ok = ok_budget && ok_scratch;
             fits[k] = ok ? 1u : 0u;
             mesh_offset_blocks[k] = (ok && nb != 0u) ? cursor : 0u;
             if (ok) cursor += nb;
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (!active) return;
-    // With an exhausted list only zero-work jobs survive, all at offset 0.
-    if (prior >= BUDGET) {
-        offset = 0u;
-        if (cost != 0u) rec0 = rec1 = rec2 = 0u;
-    } else if (replay != 0u) {
-        offset = mesh_offset_blocks[gi];
-        if (fits[gi] == 0u) rec0 = rec1 = rec2 = 0u;
+    if (active) {
+        // With an exhausted list only zero-work jobs survive, all at offset 0.
+        if (prior >= BUDGET) {
+            offset = 0u;
+            if (cost != 0u) rec0 = rec1 = rec2 = 0u;
+        } else if (replay != 0u) {
+            offset = mesh_offset_blocks[gi];
+            if (fits[gi] == 0u) rec0 = rec1 = rec2 = 0u;
+        }
+        if (kind == 12u && rec0 != 0u && need_blocks != 0u) {
+            InterlockedMax(wave_peak, offset + need_blocks);
+        }
     }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0u && n != 0u) {
+        if (wave_peak != 0u) InterlockedMax(stats[0], wave_peak);
+        if (wave_ovf != 0u) InterlockedAdd(stats[1], wave_ovf);
+        InterlockedAdd(stats[2], 1u);
+    }
+    if (!active) return;
 
 #else
 #ifdef PASCAL_SEGMENTS
@@ -227,7 +256,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // precisely one segment, including pair jobs and zero-sized requests.
     if (gi < 32u) {
         uint subtotal = 0u;
-        [unroll] for (uint j = gi; j < 256u; j += 32u) subtotal += costs[j];
+        [unroll] for (uint j = gi; j < 512u; j += 32u) subtotal += costs[j];
         partial_cost[gi] = subtotal;
     }
     // The allocator resets at every independent scratch segment. Speculate
@@ -238,6 +267,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if (k != gi && mesh_wave_reset[k] != 0u) break;
             uint nb = mesh_need_blocks[k];
             bool ok = nb <= hdr_blocks - cursor;
+            if (!ok) InterlockedAdd(wave_ovf, 1u);
             fits[k] = ok ? 1u : 0u;
             mesh_offset_blocks[k] = (ok && nb != 0u) ? cursor : 0u;
             if (ok) cursor += nb;
@@ -252,14 +282,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // Rejected jobs consume no work budget. A scratch rejection still
         // consumes its accepted work cost. Preserve both rules exactly.
         if (before >= BUDGET || total_cost > BUDGET - before) {
+            wave_ovf = 0u;
             uint cursor = 0u;
             [loop] for (uint k = 0u; k < n; ++k) {
                 uint c = costs[k];
-                bool ok = c == 0u || (before < BUDGET && c <= BUDGET - before);
-                if (ok) before += c;
+                bool ok_budget = c == 0u || (before < BUDGET && c <= BUDGET - before);
+                if (ok_budget) before += c;
                 if (mesh_wave_reset[k] != 0u) cursor = 0u;
                 uint nb = mesh_need_blocks[k];
-                ok = ok && nb <= hdr_blocks - cursor;
+                bool ok_scratch = nb <= hdr_blocks - cursor;
+                if (ok_budget && !ok_scratch) wave_ovf += 1u;
+                bool ok = ok_budget && ok_scratch;
                 fits[k] = ok ? 1u : 0u;
                 mesh_offset_blocks[k] = (ok && nb != 0u) ? cursor : 0u;
                 if (ok) cursor += nb;
@@ -272,9 +305,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // Compute total group cost and reserve once with a single InterlockedAdd
         // (no 32-iteration CAS retry loop, matching indirect.rs #1477).
         uint total_cost = 0u;
-        // 256 jobs * 65535 groups * 128 fits in uint.
-        for (uint j = 0u; j < n; j++) total_cost += costs[j];
-        total_cost = min(total_cost, BUDGET);
+        for (uint j = 0u; j < n; j++) total_cost = min(total_cost + costs[j], BUDGET);
         uint before = BUDGET;
         if (total_cost > 0u) {
             InterlockedAdd(budget[0], total_cost, before);
@@ -300,6 +331,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     mesh_offset_blocks[k] = cursor;
                     cursor += nb;
                 } else {
+                    wave_ovf += 1u;
                     fits[k] = 0u;
                     mesh_offset_blocks[k] = 0u;
                 }
@@ -311,14 +343,25 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
 
 #endif
-    if (!active) return;
-
-    if (fits[gi] == 0u) {
-        rec0 = 0u;
-        rec1 = 0u;
-        rec2 = 0u;
+    uint offset = 0u;
+    if (active) {
+        if (fits[gi] == 0u) {
+            rec0 = 0u;
+            rec1 = 0u;
+            rec2 = 0u;
+        }
+        offset = mesh_offset_blocks[gi];
+        if (kind == 12u && rec0 != 0u && need_blocks != 0u) {
+            InterlockedMax(wave_peak, offset + need_blocks);
+        }
     }
-    uint offset = mesh_offset_blocks[gi];
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0u && n != 0u) {
+        if (wave_peak != 0u) InterlockedMax(stats[0], wave_peak);
+        if (wave_ovf != 0u) InterlockedAdd(stats[1], wave_ovf);
+        InterlockedAdd(stats[2], 1u);
+    }
+    if (!active) return;
 #endif
     uint dw = j2 >> 2u;
     uint instances = rec0 * rec1 * rec2;
@@ -376,11 +419,31 @@ pub(crate) fn report(frames: f64) {
 struct Packer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    stats_uav: ID3D12Resource,
+    stats_uav_gpu: u64,
+    stats_rb: ID3D12Resource,
+    stats_rb_ptr: usize,
+    stats_copies: AtomicU64,
 }
 
-// SAFETY: D3D12 objects are free-threaded.
+// SAFETY: D3D12 objects are free-threaded; `stats_rb_ptr` is a persistently mapped
+// 16-byte readback buffer alive for the lifetime of the static `Packer`.
 unsafe impl Send for Packer {}
 unsafe impl Sync for Packer {}
+
+/// Snapshot of GPU mesh-scratch utilization `(peak_blocks, overflows, waves)`
+/// read asynchronously from the 16-byte mapped readback buffer (0 GPU stall).
+pub(crate) fn gpu_scratch_stats() -> (u32, u32, u32) {
+    let Some(p) = packer() else {
+        return (0, 0, 0);
+    };
+    let ptr = p.stats_rb_ptr as *const u32;
+    if ptr.is_null() {
+        return (0, 0, 0);
+    }
+    // SAFETY: `stats_rb_ptr` is a persistently mapped 16-byte aligned readback buffer.
+    unsafe { (ptr.read_volatile(), ptr.add(1).read_volatile(), ptr.add(2).read_volatile()) }
+}
 
 fn packer() -> Option<&'static Packer> {
     static MADE: std::sync::OnceLock<Option<Packer>> = std::sync::OnceLock::new();
@@ -452,8 +515,8 @@ fn make_packer(mode: Option<&str>) -> windows::core::Result<Packer> {
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    let mut params = Vec::with_capacity(11);
-    for r in 0..9u32 {
+    let mut params = Vec::with_capacity(SOURCES + 4);
+    for r in 0..(SOURCES as u32 + 1) {
         params.push(crate::host::root_param_descriptor(
             D3D12_ROOT_PARAMETER_TYPE_SRV,
             r,
@@ -467,9 +530,23 @@ fn make_packer(mode: Option<&str>) -> windows::core::Result<Packer> {
         D3D12_ROOT_PARAMETER_TYPE_UAV,
         1,
     ));
+    params.push(crate::host::root_param_descriptor(
+        D3D12_ROOT_PARAMETER_TYPE_UAV,
+        2,
+    ));
     let root = crate::host::root_signature_from_params(device, &params)?;
-    // SAFETY: valid shader blob and root signature.
+    let h = host().ok_or_else(windows::core::Error::empty)?;
+    let stats_uav = h
+        .uav_buffer(crate::hostmem::Pool::Bind, 256)
+        .ok_or_else(windows::core::Error::empty)?;
+    let stats_rb = h
+        .read_back_buffer(crate::hostmem::Pool::Bind, 256)
+        .ok_or_else(windows::core::Error::empty)?;
+    // SAFETY: valid shader blob, root signature, and 256-byte readback buffer.
     unsafe {
+        let mut mapped = std::ptr::null_mut();
+        stats_rb.Map(0, None, Some(&mut mapped))?;
+        let stats_uav_gpu = stats_uav.GetGPUVirtualAddress();
         let bytes =
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -486,7 +563,15 @@ fn make_packer(mode: Option<&str>) -> windows::core::Result<Packer> {
             Some("PASCAL_SEGMENTS") => 2,
             _ => 1,
         }, Ordering::Relaxed);
-        Ok(Packer { root, pso })
+        Ok(Packer {
+            root,
+            pso,
+            stats_uav,
+            stats_uav_gpu,
+            stats_rb,
+            stats_rb_ptr: mapped as usize,
+            stats_copies: AtomicU64::new(0),
+        })
     }
 }
 
@@ -516,6 +601,8 @@ pub(crate) struct Table {
     count: u32,
     /// Shared mesh scratch buffer assigned to this pass (if packed).
     pub(crate) mesh_scratch: Option<ID3D12Resource>,
+    /// Minimum scratch limit (in 256B blocks) written to `hdr[3]` across all waves in this table.
+    min_scratch_blocks: u32,
 }
 
 // SAFETY: `at` points to upload memory kept alive on the HostList (`list.keep`).
@@ -554,11 +641,47 @@ impl Table {
                 };
                 l.SetComputeRootShaderResourceView(i as u32, gpu);
             }
-            l.SetComputeRootShaderResourceView(8, fallback_gpu);
-            l.SetComputeRootUnorderedAccessView(9, dst.GetGPUVirtualAddress() + dst_base);
-            l.SetComputeRootUnorderedAccessView(10, budget);
+            l.SetComputeRootShaderResourceView(SOURCES as u32, fallback_gpu);
+            l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress() + dst_base);
+            l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
+            l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 3, p.stats_uav_gpu);
             crate::cardzones::own(list, "mesh indirect pack");
             l.Dispatch(1, 1, 1);
+            // Sample GPU peak scratch usage + overflow count once every 256 tables
+            // (16-byte async copy to persistently mapped readback; 0 stall, 0 state drift).
+            if (p.stats_copies.fetch_add(1, Ordering::Relaxed) & 255) == 0 {
+                let to_copy = D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    pResource: std::mem::transmute_copy(&p.stats_uav),
+                    Offset: 0,
+                    Size: u64::MAX,
+                };
+                let g1 = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &raw const to_copy },
+                };
+                list.list7.Barrier(&[g1]);
+                l.CopyBufferRegion(&p.stats_rb, 0, &p.stats_uav, 0, 16);
+                let to_uav = D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    pResource: std::mem::transmute_copy(&p.stats_uav),
+                    Offset: 0,
+                    Size: u64::MAX,
+                };
+                let g2 = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &raw const to_uav },
+                };
+                list.list7.Barrier(&[g2]);
+            }
         }
         crate::barriers::clamp_after(list, &dst);
         Some(Self {
@@ -568,6 +691,7 @@ impl Table {
             dst_base,
             count: 0,
             mesh_scratch: None,
+            min_scratch_blocks: u32::MAX,
         })
     }
 
@@ -583,6 +707,29 @@ impl Table {
             hdr.add(3).write_volatile(blocks);
         }
         self.mesh_scratch = Some(scratch.clone());
+        self.min_scratch_blocks = blocks;
+    }
+
+    #[inline]
+    pub(crate) fn mesh_scratch_matches(&self, scratch: &ID3D12Resource) -> bool {
+        self.mesh_scratch
+            .as_ref()
+            .is_some_and(|s| s.as_raw() == scratch.as_raw())
+    }
+
+    /// Lowers `hdr[3]` (the GPU packer's upper scratch bound in 256-byte blocks)
+    /// when direct mesh draws claim space from the top of the same scratch buffer.
+    #[inline]
+    pub(crate) fn clamp_mesh_scratch(&mut self, max_bytes: u64) {
+        let blocks = (max_bytes >> 8).min(u64::from(u32::MAX)) as u32;
+        if blocks < self.min_scratch_blocks {
+            self.min_scratch_blocks = blocks;
+            let hdr = self.at as *mut u32;
+            // SAFETY: `self.at` is mapped upload memory read when the list executes.
+            unsafe {
+                hdr.add(3).write_volatile(blocks);
+            }
+        }
     }
 
     pub(crate) fn place(&mut self, list: &HostList, source_id: u64, src_offset: u64, job: JobKind) -> Option<u64> {

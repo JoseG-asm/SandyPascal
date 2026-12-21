@@ -3213,6 +3213,15 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     if REBIND_CAPTURING.load(Acquire) && rebind_button(message, wparam, &SWALLOWED, &REBIND_MOUSE_VK) {
         return Some(0);
     }
+    // Full mouse support inside the F10 settings overlay (hover, LMB/RMB, wheel, arrow cursor).
+    if MENU_OPEN.load(Acquire) {
+        if crate::mouselook::captured() {
+            crate::mouselook::set_captured(hwnd, false);
+        }
+        if let Some(handled) = crate::settings::on_window_mouse(hwnd, message, wparam, lparam) {
+            return Some(handled);
+        }
+    }
     crate::mouselook::window_message(hwnd, message, lparam);
     if !MENU_OPEN.load(Relaxed)
         && matches!(

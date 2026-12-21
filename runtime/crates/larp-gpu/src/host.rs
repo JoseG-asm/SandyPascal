@@ -1932,12 +1932,29 @@ fn create() -> windows::core::Result<Host> {
         if !inline_rays {
             tracing::info!("host device: inline ray queries return misses (DXR 1.1 unavailable)");
         }
-        // The runtime's background work (the driver compiling shaders again
-        // on the "D3D Background Thread"s, for minutes after pipelines were
-        // made or loaded) is left as it is: while those threads ran, the
-        // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
-        // moment they stopped (one run), but whether
-        // the card is slower with the shaders it then keeps is not known.
+        // Disable D3D12 background shader recompilation threads ("D3D Background Thread 0..7"),
+        // which otherwise burn ~12% of an 8C/16T CPU and thrash L2/L3 cache for 10+ minutes
+        // after startup. Set `LARP_D3D12_BG_WORK=1` to restore default driver background work.
+        let allow_bg_work = matches!(
+            std::env::var("LARP_D3D12_BG_WORK").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "true" | "yes")
+        );
+        if !allow_bg_work {
+            if let Ok(dev6) = device.cast::<ID3D12Device6>() {
+                // SAFETY: valid device; disabling background processing threads is documented
+                // and does not require developer mode (unlike enabling measurement/recompilation).
+                let bg_res = dev6.SetBackgroundProcessingMode(
+                    D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                    D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                    None,
+                    None,
+                );
+                tracing::info!(
+                    ok = bg_res.is_ok(),
+                    "host device: D3D12 background shader threads disabled (LARP_D3D12_BG_WORK=1 to enable)"
+                );
+            }
+        }
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();

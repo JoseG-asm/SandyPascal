@@ -2,22 +2,35 @@
 
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Mode {
-    All,
-    Near,
-    Off,
+    All = 0,
+    Near = 1,
+    Off = 2,
+    Close = 3,
 }
 
 static MODE: AtomicU8 = AtomicU8::new(Mode::All as u8);
+static LIVE_OVERRIDE: AtomicBool = AtomicBool::new(false);
 
 pub fn set(mode: Mode) {
     MODE.store(mode as u8, Ordering::Relaxed);
+}
+
+/// Called when the user changes `Shadow rendering` live in the F10 menu,
+/// overriding any startup `LARP_SKIP_SHADOW_MESH` env var without restarting.
+pub fn set_live(mode: Mode) {
+    MODE.store(mode as u8, Ordering::Relaxed);
+    LIVE_OVERRIDE.store(true, Ordering::Release);
+}
+
+pub(crate) fn live_override() -> Option<Mode> {
+    LIVE_OVERRIDE.load(Ordering::Acquire).then(Mode::current)
 }
 
 fn log_atlas_once(width: u32, height: u32, array_size: u32, slice: u32, tile: u32, mode: Mode, skipped: bool) {
@@ -37,6 +50,7 @@ fn log_atlas_once(width: u32, height: u32, array_size: u32, slice: u32, tile: u3
             match mode {
                 Mode::All => "all",
                 Mode::Near => "near",
+                Mode::Close => "close",
                 Mode::Off => "off",
             },
             skipped,
@@ -86,6 +100,7 @@ impl Mode {
         match MODE.load(Ordering::Relaxed) {
             1 => Self::Near,
             2 => Self::Off,
+            3 => Self::Close,
             _ => Self::All,
         }
     }
@@ -105,12 +120,13 @@ impl Mode {
             0
         };
         let cascades = is_sun_cascade_atlas(width, height, array_size, tile_u32);
+        let skip_1536 = self == Self::Close && (width, height) == (1536, 1536);
         let local_shadow = self == Self::Off
             && tile_u32 > 0
             && ((width, height) == (1536, 1536)
                 || (width == height && (256..=2048).contains(&width) && array_size >= 4)
                 || (width == height && (512..=4096).contains(&width) && tile_u32 <= width));
-        if !(cascades || local_shadow) {
+        if !(cascades || local_shadow || skip_1536) {
             return false;
         }
         let skipped = viewports.iter().all(|vp| {
@@ -124,14 +140,15 @@ impl Mode {
             {
                 return false;
             }
-            if self == Self::Off {
+            if self == Self::Off || skip_1536 {
                 return true;
             }
             let columns = ((width as f32 / tile).round() as u32).max(1);
             let column = (vp.TopLeftX / tile).round() as u32;
             let row = (vp.TopLeftY / tile).round() as u32;
             let cascade = if slice > 0 { slice } else { row.saturating_mul(columns).saturating_add(column) };
-            cascade >= 2
+            let keep = if self == Self::Close { 1 } else { 2 };
+            cascade >= keep
         });
         log_atlas_once(width, height, array_size, slice, tile_u32, self, skipped);
         skipped
@@ -172,5 +189,10 @@ mod tests {
         assert!(!Mode::Off.skips((1920, 1080, 1, 0), &[top]));
         assert!(!Mode::Off.skips((512, 2048, 1, 0), &[]));
         assert!(!Mode::All.skips((512, 2048, 1, 0), &[far]));
+        // Mode::Close keeps only cascade 0 and skips 1536x1536 (same as LARP_SKIP_SHADOW_MESH=pascal)
+        assert!(!Mode::Close.skips((512, 512, 4, 0), &[tile512]));
+        assert!(Mode::Close.skips((512, 512, 4, 1), &[tile512]));
+        assert!(Mode::Close.skips((1536, 1536, 1, 0), &[array]));
+        assert!(!Mode::Close.skips((512, 512, 6, 2), &[tile512]));
     }
 }

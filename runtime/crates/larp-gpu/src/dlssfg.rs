@@ -1100,6 +1100,11 @@ struct Presenting {
     anew: bool,
     /// The time between the title's last two presents.
     step: Duration,
+    /// 5-sample ring buffer of recent title frame intervals for outlier-immune
+    /// median MVFG frame pacing (prevents single-frame hitches from causing sawtooth).
+    step_ring: [Duration; 5],
+    step_count: u8,
+    step_pos: usize,
     failures: u32,
 }
 
@@ -1132,6 +1137,9 @@ impl Presenting {
             earlier: None,
             anew: true,
             step: Duration::from_micros(33_333),
+            step_ring: [Duration::from_micros(33_333); 5],
+            step_count: 0,
+            step_pos: 0,
             failures: 0,
         })
     }
@@ -1546,11 +1554,26 @@ pub(crate) fn present(
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
+        // Smooth interval estimate so a single-frame spike does not double the
+        // next frame's pacing steps and trigger catch-up sawtooth oscillation.
         let upper_ms = if generator == Generator::Mvfg { 160 } else { 100 };
         let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(upper_ms));
-        p.interval = (p.interval + step) / 2;
+        static SMOOTH: OnceLock<bool> = OnceLock::new();
+        let smooth = *SMOOTH.get_or_init(|| {
+            !std::env::var("LARP_MVFG_PACER_SMOOTH")
+                .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+        });
+        p.step_ring[p.step_pos] = step;
+        p.step_pos = (p.step_pos + 1) % p.step_ring.len();
+        if (p.step_count as usize) < p.step_ring.len() {
+            p.step_count += 1;
+        }
+        p.interval = if generator == Generator::Mvfg && smooth {
+            let med = median_step(&p.step_ring, p.step_count as usize);
+            (p.interval * 3 + med) / 4
+        } else {
+            (p.interval + step) / 2
+        };
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
@@ -2276,9 +2299,31 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
+fn median_step(ring: &[Duration; 5], count: usize) -> Duration {
+    let n = count.clamp(1, ring.len());
+    let mut buf = [Duration::ZERO; 5];
+    buf[..n].copy_from_slice(&ring[..n]);
+    buf[..n].sort_unstable();
+    buf[n / 2]
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Arc, COPY_SLOTS, CopySlot, copy_slot};
+    use super::{Arc, COPY_SLOTS, CopySlot, Duration, copy_slot, median_step};
+
+    #[test]
+    fn mvfg_median_step_ignores_single_frame_hitch_spike() {
+        let mut ring = [
+            Duration::from_millis(45),
+            Duration::from_millis(48),
+            Duration::from_millis(160), // single hitch outlier
+            Duration::from_millis(47),
+            Duration::from_millis(46),
+        ];
+        assert_eq!(median_step(&ring, 5), Duration::from_millis(47));
+        ring[0] = Duration::from_millis(8); // short catch-up burst
+        assert_eq!(median_step(&ring, 5), Duration::from_millis(47));
+    }
 
     #[test]
     fn input_copy_pool_uses_only_idle_slots() {
