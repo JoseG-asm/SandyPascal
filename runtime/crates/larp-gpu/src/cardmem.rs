@@ -264,7 +264,9 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
         1 => u32::from(far),
         2 => u32::from(band <= 2),
         3 => 1 + u32::from(far),
-        _ => MOST_TEXTURE_DROP,
+        // Adaptive pressure has a two-level ceiling. The independent
+        // user setting can still request a third level via texture_drop().
+        _ => 2,
     }
 }
 

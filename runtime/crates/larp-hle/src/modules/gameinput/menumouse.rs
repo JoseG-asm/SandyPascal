@@ -75,7 +75,45 @@ pub fn cursor_norm() -> [f32; 2] {
 /// The cursor, if it moved since a menu last took it.
 pub fn take_hover_if_moved() -> Option<[f32; 2]> {
     let seq = HOVER_SEQ.load(Ordering::Acquire);
-    (HOVER_TAKEN.swap(seq, Ordering::AcqRel) != seq).then(cursor_norm)
+    if HOVER_TAKEN.load(Ordering::Acquire) == seq { return None; }
+    let position = lock(&UI).confirm.map(|(_, pos)| pos).unwrap_or_else(cursor_norm);
+    Some(position)
+}
+
+/// Acknowledge a click only after the game has processed native focus.
+/// A missing widget at a pause carousel arrow gets a directional press.
+fn carousel(pos: [f32; 2]) -> Option<u32> {
+    let [x,y] = pos;
+    if (y - 0.5).abs() > 0.026 { return None; }
+    if (x - 0.043).abs() < 0.015 { Some(super::LEFT) }
+    else if (x - 0.957).abs() < 0.015 { Some(super::RIGHT) }
+    else { None }
+}
+
+pub(crate) fn focused(position: [f32; 2], pause_gap: bool) {
+    let mut ui = lock(&UI);
+    if ui.mode != UiMode::Menu { return; }
+    if let Some((_, target)) = ui.confirm {
+        if target != position { return; }
+        ui.confirm = None;
+        if let Some(key) = carousel(target).filter(|_| pause_gap) {
+            ui.lmb.release();
+            ui.pulse(key);
+        } else {
+            ui.pulse(A);
+        }
+    }
+    if cursor_norm() == position {
+        HOVER_TAKEN.store(HOVER_SEQ.load(Ordering::Acquire), Ordering::Release);
+    }
+}
+
+#[test]
+fn carousel_hit_boxes_are_local_to_the_midline() {
+    assert_eq!(carousel([82.0 / 1920.0, 0.5]), Some(super::LEFT));
+    assert_eq!(carousel([1838.0 / 1920.0, 0.5]), Some(super::RIGHT));
+    assert_eq!(carousel([0.04, 0.3]), None);
+    assert_eq!(carousel([0.5, 0.5]), None);
 }
 
 /// The map's cursor follows the mouse (it moved, clicked or scrolled on the map).
@@ -172,6 +210,8 @@ struct Ui {
     xb1: bool,
     xb2: bool,
     pulses: Vec<(u32, Instant)>,
+    pending: u32,
+    confirm: Option<(Instant, [f32; 2])>,
     wheel_steps: i32,
     wheel_rest: i32,
     /// The wheel's press: up or down, and since when; then a gap until.
@@ -188,6 +228,8 @@ static UI: Mutex<Ui> = Mutex::new(Ui {
     xb1: false,
     xb2: false,
     pulses: Vec::new(),
+    pending: 0,
+    confirm: None,
     wheel_steps: 0,
     wheel_rest: 0,
     wheel_now: None,
@@ -245,6 +287,7 @@ impl Ui {
 
     fn pulse(&mut self, button: u32) {
         self.pulses.retain(|(b, _)| *b != button);
+        self.pending |= button;
         self.pulses.push((button, Instant::now()));
     }
 
@@ -344,7 +387,9 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
                 ui.last_xy = Some(at);
                 set_map_cursor_active(true);
             } else {
-                ui.pulse(A);
+                // Re-hit-test even without movement after scrolling or changing screens.
+                HOVER_SEQ.fetch_add(1, Ordering::AcqRel);
+                ui.confirm = Some((Instant::now(), norm));
             }
         }
         wm::WM_LBUTTONUP => {
@@ -384,6 +429,14 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
         wm::WM_MOUSEWHEEL => {
             let delta = i32::from((wparam >> 16) as u16 as i16);
             if map && crate::mouselook::map_zoom_hooked() {
+                // WM_MOUSEWHEEL coordinates are in screen space, unlike WM_MOUSEMOVE.
+                let mut point = windows_sys::Win32::Foundation::POINT { x: at.0, y: at.1 };
+                if let Some(size) = size {
+                    // SAFETY: the window procedure owns hwnd and point is writable.
+                    if unsafe { windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point) } != 0 {
+                        place(norm_at(point.x, point.y, size));
+                    }
+                }
                 set_map_cursor_active(true);
                 ZOOM_WHEEL.fetch_add(delta, Ordering::Relaxed);
             } else {
@@ -409,9 +462,14 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
     }
     ui.poll_buttons(buttons_held);
     let now = Instant::now();
-    ui.pulses.retain(|(_, at)| now.duration_since(*at) < PULSE);
+    if ui.confirm.is_some_and(|(start, _)| now.duration_since(start) >= Duration::from_millis(180)) {
+        ui.confirm = None;
+        ui.pulse(A);
+    }
+    let pending = std::mem::take(&mut ui.pending);
+    ui.pulses.retain(|(bit, at)| pending & *bit != 0 || now.duration_since(*at) < PULSE);
     let mut buttons = ui.pulses.iter().fold(0, |v, (b, _)| v | b);
-    if mode == UiMode::Menu && ui.lmb.down {
+    if mode == UiMode::Menu && ui.lmb.down && ui.confirm.is_none() {
         buttons |= A;
     }
     if ui.rmb {

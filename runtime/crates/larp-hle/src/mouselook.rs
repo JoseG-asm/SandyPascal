@@ -1761,7 +1761,11 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
                 };
                 walk_focus(base, kind == 1, obj, obj, px, py, 0, &mut best);
             }
-            let Some((_, hover)) = best else { return };
+            let Some((_, hover)) = best else {
+                let paused = matches!(read_menu_or_paused(), Some("pause_menu" | "menu_pause" | "user_pause" | "frontend"));
+                mm::focused([nx, ny], paused);
+                return;
+            };
             let set_target = |mgr: bool, root: u64, widget: u64| {
                 let (at, how) = if mgr { (FWUI_MGR_SET_TARGET, 2) } else { (FWUI_CTRL_SET_TARGET, 3) };
                 let f: unsafe extern "C" fn(u64, *const HitTarget, u32) = std::mem::transmute(base + at);
@@ -1784,6 +1788,7 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
                     }
                 }
             }
+            mm::focused([nx, ny], false);
         }
     });
 }
