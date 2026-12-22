@@ -6921,15 +6921,56 @@ impl State {
                             .all(|i| built.owing[i] & table_plan.named_bits[i] == 0)
                         && picks.iter().all(|&k| !built.owes(k))))
             {
-                let needs_byte_views = !built.bytes.is_empty()
-                    && (table_plan.every_slot
-                        || built.bytes.iter().any(|&k| {
-                            let idx = k as usize / 64;
-                            let bit = 1u64 << (k % 64);
-                            table_plan.slot_bits.get(idx).is_some_and(|w| w & bit != 0)
-                                && (table_plan.named_bits.get(idx).is_some_and(|w| w & bit != 0)
-                                    || picks.contains(&k))
-                        }));
+                if built.bytes.is_empty() {
+                    #[cfg(feature = "diagnostics")]
+                    let pipeline = self.pipeline;
+                    if built.counts != now {
+                        if built.counts.buffers != now.buffers || built.counts.textures != now.textures {
+                            crate::tablefill::add(crate::tablefill::N::Emptied, 1);
+                        }
+                        if built.counts.objects != now.objects {
+                            crate::tablefill::add(crate::tablefill::N::Opened, 1);
+                        }
+                        built.counts = now;
+                    }
+                    crate::tablefill::add(crate::tablefill::N::Found, 1);
+                    if built.owed == 0 {
+                        if !built.found.is_empty() {
+                            built.found.clear();
+                        }
+                        crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                    }
+                    starts.push(Placed {
+                        slot,
+                        source: Source::Table(at),
+                        len: built.words.len(),
+                        chunk: built.chunk,
+                        offset: built.offset,
+                    });
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let len = built.words.len();
+                        for &(dword, end, computed) in &table_plan.constant_reads {
+                            let k = (dword / 8) as usize;
+                            let word = if k < len { Some(built.words[k]) } else { None };
+                            if word.is_some_and(|w| w & larp_shader::emit::CONSTANTS_IN_HEAP != 0)
+                                && let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32)
+                            {
+                                let place = (std::ptr::from_ref(t) as usize, slot, dword);
+                                crate::constcheck::read_past(place, address, size, end, computed, || program_of(pipeline, t));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let needs_byte_views = table_plan.every_slot
+                    || built.bytes.iter().any(|&k| {
+                        let idx = k as usize / 64;
+                        let bit = 1u64 << (k % 64);
+                        table_plan.slot_bits.get(idx).is_some_and(|w| w & bit != 0)
+                            && (table_plan.named_bits.get(idx).is_some_and(|w| w & bit != 0)
+                                || picks.contains(&k))
+                    });
                 let cached_own = if cfg!(not(feature = "diagnostics"))
                     && needs_byte_views
                     && single_table_stage

@@ -722,6 +722,11 @@ pub(crate) fn audio_thread(priority: Option<i32>, role: &'static str, mmcss: boo
     console_float_mode();
     let thread = current_thread();
     let policy = AudioCores::get();
+    // Keep the dedicated audio core (`0xc000`) exclusively for the title's real
+    // audio mixer (which needs zero preemption). Placing XMA + DSP (5 prio-15
+    // threads total) onto the same single physical core caused XMA decode bursts
+    // to starve DSP convolution (>17 ms queue spikes). Let XMA/DSP run via
+    // `bind_audio` on the general worker pool.
     let mut bound = bind_audio(thread, policy);
     let priority = priority?;
     let high_qos = disable_thread_power_throttling(thread);
@@ -729,8 +734,7 @@ pub(crate) fn audio_thread(priority: Option<i32>, role: &'static str, mmcss: boo
     let raised = unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) != 0 };
     let guard = if mmcss { register_pro_audio() } else { None };
     // Windows `AvSetMmThreadCharacteristicsW` resets thread affinity back to the
-    // process mask. Re-apply audio worker affinity AFTER MMCSS registration so
-    // layer workers (XMA/DSP/APU) never drift onto the dedicated audio mixer core.
+    // process mask. Re-apply audio worker affinity AFTER MMCSS registration.
     if guard.is_some() {
         bound = bind_audio(thread, policy);
     }

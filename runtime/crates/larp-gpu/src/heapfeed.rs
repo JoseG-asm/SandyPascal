@@ -526,11 +526,24 @@ fn coalesce_spans_into<W: SmallEntry>(
     max_total_gap: u64,
     out: &mut Vec<CoalescedBlock>,
 ) {
+    writes.sort_unstable_by_key(|w| (w.at(), w.order_key()));
+    coalesce_spans_sorted_into(writes, heap_start, cards_own, max_gap, max_span, max_total_gap, out);
+}
+
+fn coalesce_spans_sorted_into<W: SmallEntry>(
+    writes: &[W],
+    heap_start: usize,
+    cards_own: &[(usize, usize)],
+    max_gap: u64,
+    max_span: u64,
+    max_total_gap: u64,
+    out: &mut Vec<CoalescedBlock>,
+) {
     out.clear();
     if writes.is_empty() {
         return;
     }
-    writes.sort_unstable_by_key(|w| (w.at(), w.order_key()));
+    debug_assert!(writes.is_sorted_by_key(|w| (w.at(), w.order_key())));
     let mut bridged_gap_total: u64 = 0;
     let large_gap_budget = (max_total_gap * 3) / 4;
     for (idx, &w) in writes.iter().enumerate() {
@@ -1367,38 +1380,39 @@ static SUBMIT_COALESCE: Mutex<SubmitCoalescer> = Mutex::new(SubmitCoalescer {
     cards_own: None,
 });
 
-/// Merges `cards_own` with every large `queued` write's title-address span (and
-/// any `extra` small-write spans) into sorted, disjoint non-bridgeable barrier
-/// ranges in `out`. Passing `out` to `coalesce_spans_into` guarantees no bridged
-/// gap can ever overwrite `cards_own` OR an adjacent large/overlapping write,
-/// allowing full `COALESCE_GAP` coalescing even when large writes sit right next
-/// to small writes.
-fn build_skip_ranges(
-    cards_own: &[(usize, usize)],
+/// Only copies near this take's small writes can obstruct a bridged gap.
+/// When no copy meets that window, borrow the already sorted card ranges directly.
+fn build_skip_ranges<'a>(
+    cards_own: &'a [(usize, usize)],
     heap_start: usize,
     queued: &[Queued],
     extra: &[ShardedSmallWrite],
-    out: &mut Vec<(usize, usize)>,
-) {
+    bounds: (u64, u64),
+    max_gap: u64,
+    out: &'a mut Vec<(usize, usize)>,
+) -> &'a [(usize, usize)] {
     out.clear();
+    if max_gap == 0 || (queued.is_empty() && extra.is_empty()) {
+        return cards_own;
+    }
+    let lo = bounds.0.saturating_sub(max_gap);
+    let hi = bounds.1.saturating_add(max_gap);
+    let spans = queued.iter().map(|q| (q.at, q.len))
+        .chain(extra.iter().map(|w| (w.at, u64::from(w.len))));
+    for (at, len) in spans {
+        if at >= hi || at.saturating_add(len) <= lo {
+            continue;
+        }
+        let a = heap_start.saturating_add(at as usize);
+        let b = a.saturating_add(len as usize);
+        if a < b {
+            out.push((a, b));
+        }
+    }
+    if out.is_empty() {
+        return cards_own;
+    }
     out.extend_from_slice(cards_own);
-    for q in queued {
-        let a = heap_start.saturating_add(q.at as usize);
-        let b = a.saturating_add(q.len as usize);
-        if a < b {
-            out.push((a, b));
-        }
-    }
-    for w in extra {
-        let a = heap_start.saturating_add(w.at as usize);
-        let b = a.saturating_add(usize::from(w.len));
-        if a < b {
-            out.push((a, b));
-        }
-    }
-    if out.len() <= 1 {
-        return;
-    }
     out.sort_unstable();
     let mut write = 0usize;
     for read in 1..out.len() {
@@ -1411,6 +1425,7 @@ fn build_skip_ranges(
         }
     }
     out.truncate(write + 1);
+    out
 }
 
 /// Each queued copy is (start, exclusive end, sequence number). Keep the
@@ -1423,6 +1438,7 @@ fn build_skip_ranges(
 /// - `overlap_out`: the rare small writes that literally overlap a large write
 ///   in `queued` (or another write in `overlap_out`), with the conflicting large
 ///   writes' sorted `seq` boundaries written to `conflict_seqs`.
+/// Returns true only when the sweep sorted the clean writes by (at, seq).
 fn partition_overlapping_small_writes(
     queued: impl Iterator<Item = (u64, u64, u64)>,
     writes: &mut Vec<ShardedSmallWrite>,
@@ -1431,12 +1447,12 @@ fn partition_overlapping_small_writes(
     overlap_out: &mut Vec<ShardedSmallWrite>,
     conflict_seqs: &mut Vec<u64>,
     spans: &mut Vec<(u64, u64, u64)>,
-) {
+) -> bool {
     overlap_out.clear();
     conflict_seqs.clear();
     spans.clear();
     if writes.is_empty() {
-        return;
+        return false;
     }
     for (lo, hi, seq) in queued {
         if lo < small_max && hi > small_min {
@@ -1444,13 +1460,13 @@ fn partition_overlapping_small_writes(
         }
     }
     if spans.is_empty() {
-        return;
+        return false;
     }
     // A lone queued copy in a hole is cheaper to reject with one scan.
     if let &[(lo, hi, _)] = spans.as_slice()
         && !writes.iter().any(|w| w.at + u64::from(w.len) > lo && w.at < hi)
     {
-        return;
+        return false;
     }
     // All copies cover the whole batch: no address sorting or copying needed.
     if spans.iter().all(|&(lo, hi, _)| lo <= small_min && hi >= small_max) {
@@ -1458,7 +1474,7 @@ fn partition_overlapping_small_writes(
         conflict_seqs.sort_unstable();
         conflict_seqs.dedup();
         std::mem::swap(writes, overlap_out);
-        return;
+        return false;
     }
     writes.sort_unstable_by_key(|w| (w.at, w.seq));
     spans.sort_unstable_by_key(|s| s.0);
@@ -1504,6 +1520,7 @@ fn partition_overlapping_small_writes(
     writes.truncate(clean);
     conflict_seqs.sort_unstable();
     conflict_seqs.dedup();
+    true
 }
 
 /// Split windows are consecutive and share a complete group. Cache the
@@ -1612,11 +1629,15 @@ fn shard_bytes<'a>(scratches: &'a [Vec<u8>], w: &ShardedSmallWrite) -> &'a [u8] 
     &scratches[usize::from(w.shard)][w.scratch_off as usize..][..usize::from(w.len)]
 }
 
-/// Coalesces one conflict-free epoch. Only the final contiguous copy of a
-/// chunk touches write-combined memory. GPU copies exclude alignment padding.
+/// Coalesces one conflict-free epoch. Assembles multi-write chunks in L2-cached
+/// RAM (`block_buf`) and performs one sequential copy into write-combined upload
+/// staging (crucial on Sandy Bridge / narrow WC-buffer CPUs, where scattered small
+/// writes directly into WC memory regress `small.heap` by +2.5–3 ms/frame).
+/// GPU copies exclude alignment padding.
 #[allow(clippy::too_many_arguments)]
 fn flush_sharded_batch(
     writes: &mut [ShardedSmallWrite],
+    sorted: bool,
     scratches: &[Vec<u8>],
     heap_start: usize,
     cards_own: &[(usize, usize)],
@@ -1627,7 +1648,11 @@ fn flush_sharded_batch(
     block_buf: &mut Vec<u8>,
     queued: &mut Vec<Queued>,
 ) {
-    coalesce_spans_into(writes, heap_start, cards_own, max_gap, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, blocks);
+    if sorted {
+        coalesce_spans_sorted_into(writes, heap_start, cards_own, max_gap, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, blocks);
+    } else {
+        coalesce_spans_into(writes, heap_start, cards_own, max_gap, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, blocks);
+    }
     let mut sequence = GroupSequence::default();
     let mut remaining = blocks.as_slice();
     while !remaining.is_empty() {
@@ -3686,7 +3711,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         let mut uploads = SubmitUploads { staging, made: &mut made, chunks: &mut chunks };
         let cards_own_slice: &[(usize, usize)] = cards_own.as_deref().map_or(&[], Vec::as_slice);
         let max_gap = if cards_own_slice.is_empty() { 0 } else { coalesce_gap() };
-        partition_overlapping_small_writes(
+        let clean_sorted = partition_overlapping_small_writes(
             queued.iter().map(|q| (q.at, q.at.saturating_add(q.len), q.seq)),
             writes,
             small_min,
@@ -3697,18 +3722,18 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         );
         clear_submit_batch(queued_spans);
         if !writes.is_empty() {
-            // Merge `cards_own`, all large `queued` spans, and any `overlap_writes`
-            // spans into non-bridgeable barriers so every clean small write gets
-            // full `COALESCE_GAP` coalescing in one pass without ever crossing a
-            // large or overlapping write.
-            let barriers: &[(usize, usize)] = if max_gap == 0 || (queued.is_empty() && overlap_writes.is_empty()) {
-                cards_own_slice
-            } else {
-                build_skip_ranges(cards_own_slice, heap_start, &queued, overlap_writes, skip_ranges);
-                skip_ranges.as_slice()
-            };
+            let barriers = build_skip_ranges(
+                cards_own_slice,
+                heap_start,
+                &queued,
+                overlap_writes,
+                (small_min, small_max),
+                max_gap,
+                skip_ranges,
+            );
             flush_sharded_batch(
                 writes,
+                clean_sorted,
                 scratch_pool,
                 heap_start,
                 barriers,
@@ -3730,6 +3755,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 if split > cursor {
                     flush_sharded_batch(
                         &mut overlap_writes[cursor..split],
+                        false,
                         scratch_pool,
                         heap_start,
                         cards_own_slice,
@@ -3746,6 +3772,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             if cursor < overlap_writes.len() {
                 flush_sharded_batch(
                     &mut overlap_writes[cursor..],
+                    false,
                     scratch_pool,
                     heap_start,
                     cards_own_slice,
@@ -3946,7 +3973,7 @@ mod coalesce_tests {
         let mut arena = TestArena::default();
         let mut queued = Vec::new();
         flush_sharded_batch(
-            &mut writes, &scratches, base, &[(base + 20, base + 21)], 12, 42,
+            &mut writes, false, &scratches, base, &[(base + 20, base + 21)], 12, 42,
             &mut arena, &mut Vec::new(), &mut Vec::new(), &mut queued,
         );
         assert_eq!(arena.cuts, [48]);
@@ -3977,7 +4004,7 @@ mod coalesce_tests {
         let mut queued = Vec::new();
         let mut buf = Vec::new();
         flush_sharded_batch(
-            &mut writes, &scratches, 0, &[], 0, 41, &mut arena, &mut Vec::new(), &mut buf, &mut queued,
+            &mut writes, false, &scratches, 0, &[], 0, 41, &mut arena, &mut Vec::new(), &mut buf, &mut queued,
         );
         assert_eq!(arena.cuts, [CHUNK_BUDGET, SMALL_MAX]);
         assert_eq!((arena.waiting, arena.sent_in), (0, 41));
@@ -3992,7 +4019,7 @@ mod coalesce_tests {
         }
         let mut untouched = Vec::new();
         flush_sharded_batch(
-            &mut writes[..1], &scratches, 0, &[], 0, 42, &mut arena, &mut Vec::new(), &mut untouched, &mut queued,
+            &mut writes[..1], false, &scratches, 0, &[], 0, 42, &mut arena, &mut Vec::new(), &mut untouched, &mut queued,
         );
         assert_eq!(untouched.capacity(), 0);
         assert_eq!(arena.contents(queued.last().unwrap()), &scratches[0][..SMALL_MAX - 1]);

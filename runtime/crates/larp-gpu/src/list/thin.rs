@@ -292,6 +292,10 @@ pub(super) struct Front {
     /// may read persistent descriptor tables during translation (`table_reading`).
     /// Pure copy/clear/barrier/sync lists never need to stall `before_ahead_rewrite`.
     reads_tables: bool,
+    /// Bitmask of persistent descriptor tables (`0..127`) bound by `TABLE` ops
+    /// on this stream (`0` if only transient tables or no tables; `u128::MAX` if
+    /// bound before the persistent table directory initialized).
+    tables_mask: u128,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
     /// list closed): kept until the next reset, as without the deferral.
     unrecorded: Vec<Vec<u8>>,
@@ -354,6 +358,7 @@ impl Front {
         self.value_order = false;
         self.waited_addrs.clear();
         self.reads_tables = false;
+        self.tables_mask = 0;
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
@@ -610,6 +615,10 @@ pub(crate) struct Recording {
     /// True once a blocking submission (`finish_pending`) is actively waiting on this
     /// recording; workers drain urgent recordings (largest-first) ahead of future frames.
     urgent: AtomicBool,
+    /// Monotonic submission deadline assigned by `defer_submission` (`u64::MAX` while
+    /// still unsubmitted). Workers prioritize earlier submitted batches before
+    /// speculative future-frame lists, largest-first within the same submission.
+    submit_seq: AtomicU64,
 }
 
 #[derive(Default)]
@@ -643,6 +652,7 @@ impl Recording {
             translated: AtomicU64::new(0),
             queued_words: std::sync::atomic::AtomicUsize::new(0),
             urgent: AtomicBool::new(false),
+            submit_seq: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -799,7 +809,9 @@ impl Recording {
             }
             self.queued_words.fetch_sub(chunk.len(), Relaxed);
             // (A global table is read under [`reading`], at each draw.)
+            let began = std::time::Instant::now();
             let (_calls, closed) = translate(back, &chunk, &self.abandoned);
+            TRANSLATE_CPU_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             prev = Some((chunk, closed));
         }
     }
@@ -985,22 +997,31 @@ fn start() {
                     let mut ready = held(&READY);
                     loop {
                         if !ready.is_empty() {
-                            // Urgent-first LPT scheduling: drain blocking current-submission
-                            // lists (`urgent == true`) largest-first ahead of future-frame
-                            // lists, eliminating 80–148 ms tail stalls on `finish_pending`.
+                            // Deadline + Urgent-first LPT scheduling:
+                            // 1. Blocking current-submission lists (`urgent == true`), earliest
+                            //    submission first, largest-first.
+                            // 2. Already-submitted lists (`submit_seq != u64::MAX`), earliest
+                            //    submission first, largest-first (keeps `larp-submit-ahead` fed).
+                            // 3. Unsubmitted speculative lists, largest-first (`early-large`).
                             let use_urgent = urgent_lpt_on();
-                            let mut best = 0usize;
-                            let mut best_urgent = use_urgent && ready[0].urgent.load(Acquire);
-                            let mut best_words = ready[0].queued_words.load(Relaxed);
-                            for (idx, item) in ready.iter().enumerate().skip(1) {
+                            let score = |item: &Arc<Recording>| {
                                 let u = use_urgent && item.urgent.load(Acquire);
+                                let seq = item.submit_seq.load(Acquire);
+                                let submitted = use_urgent && seq != u64::MAX;
+                                let inv_seq = if submitted { u64::MAX - seq } else { 0 };
                                 let w = item.queued_words.load(Relaxed);
-                                if (u, w) > (best_urgent, best_words) {
-                                    best_urgent = u;
-                                    best_words = w;
+                                (u, submitted, inv_seq, w)
+                            };
+                            let mut best = 0usize;
+                            let mut best_key = score(&ready[0]);
+                            for (idx, item) in ready.iter().enumerate().skip(1) {
+                                let key = score(item);
+                                if key > best_key {
+                                    best_key = key;
                                     best = idx;
                                 }
                             }
+                            let best_words = best_key.3;
                             let backlog = ready.len() >= 2 || best_words >= 256;
                             if let Some(r) = ready.remove(best) {
                                 break (r, backlog);
@@ -1262,11 +1283,47 @@ static AHEAD_REWRITE_US: AtomicU64 = AtomicU64::new(0);
 static AHEAD_VALUE_CALLS: AtomicU64 = AtomicU64::new(0);
 static AHEAD_PINNED: AtomicU64 = AtomicU64::new(0);
 static AHEAD_REWRITING: AtomicBool = AtomicBool::new(false);
+static AHEAD_REWRITING_LO: AtomicU64 = AtomicU64::new(0);
+static AHEAD_REWRITING_HI: AtomicU64 = AtomicU64::new(0);
+static NEXT_SUBMIT_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_PINNED: u64 = 512;
 // Only translations already submitted by the title must finish before a
-// subsequent rewrite of persistent descriptor tables. Other recordings
-// continue to use the per-table locks. Weak references never pin host lists.
-static AHEAD_TRANSLATING: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
+// subsequent rewrite of persistent descriptor tables. Each entry carries the
+// bitmask of persistent tables (`0..127`) the recording bound so per-table
+// rewrites (`LARP_THIN_TABLE_MASK=1`, default ON) only wait on recordings that
+// actually touch the rewritten table instead of stalling across frame halves.
+static AHEAD_TRANSLATING: Mutex<Vec<(u128, std::sync::Weak<Recording>)>> = Mutex::new(Vec::new());
+
+fn table_mask_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_THIN_TABLE_MASK").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+#[inline]
+fn ahead_rewriting_mask() -> u128 {
+    u128::from(AHEAD_REWRITING_LO.load(Acquire)) | (u128::from(AHEAD_REWRITING_HI.load(Acquire)) << 64)
+}
+
+#[inline]
+fn set_ahead_rewriting_bit(table: usize) {
+    if table < 64 {
+        AHEAD_REWRITING_LO.fetch_or(1u64 << table, Release);
+    } else {
+        AHEAD_REWRITING_HI.fetch_or(1u64 << (table - 64), Release);
+    }
+}
+
+#[inline]
+fn clear_ahead_rewriting_bits() {
+    AHEAD_REWRITING_LO.store(0, Release);
+    AHEAD_REWRITING_HI.store(0, Release);
+    AHEAD_REWRITING.store(false, Release);
+}
 
 fn before_ahead_rewrite() {
     // global_table_bound serializes rewrites. No table lock or submit lock
@@ -1279,7 +1336,7 @@ fn before_ahead_rewrite() {
     };
     let mut pending: Vec<Arc<Recording>> = submitted
         .into_iter()
-        .filter_map(|r| r.upgrade())
+        .filter_map(|(_, r)| r.upgrade())
         .filter(|r| !r.done())
         .collect();
     if !pending.is_empty() {
@@ -1292,19 +1349,60 @@ fn before_ahead_rewrite() {
     }
 }
 
+/// Per-table ahead rewrite barrier (`LARP_THIN_TABLE_MASK=1`): publishes `table`
+/// into the active rewrite mask under `AHEAD_TRANSLATING` and drains ONLY
+/// already-submitted recordings whose `tables_mask` includes `table`.
+/// Recordings touching only the other frame half keep translating undisturbed.
+fn before_ahead_rewrite_table(table: usize) {
+    let bit = 1u128 << table;
+    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    {
+        let mut journal = held(&AHEAD_TRANSLATING);
+        set_ahead_rewriting_bit(table);
+        let mut i = 0;
+        while i < journal.len() {
+            let (mask, ref weak) = journal[i];
+            let Some(rec) = weak.upgrade() else {
+                journal.swap_remove(i);
+                continue;
+            };
+            if rec.done() {
+                journal.swap_remove(i);
+                continue;
+            }
+            if mask & bit != 0 {
+                journal.swap_remove(i);
+                pending.push(rec);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if !pending.is_empty() {
+        AHEAD_REWRITES.fetch_add(pending.len() as u64, Relaxed);
+        let began = std::time::Instant::now();
+        finish_pending(&mut pending);
+        AHEAD_REWRITE_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    }
+}
+
+static TRANSLATE_CPU_US: AtomicU64 = AtomicU64::new(0);
+
 fn ahead_frame() {
     // Present already drained the worker. Retain any concurrent publication.
-    held(&AHEAD_TRANSLATING).retain(|r| r.upgrade().is_some_and(|r| !r.done()));
+    held(&AHEAD_TRANSLATING).retain(|(_, r)| r.upgrade().is_some_and(|r| !r.done()));
     if (AHEAD_FRAMES.fetch_add(1, Relaxed) + 1) % 120 != 0 {
         return;
     }
     let worker_us = AHEAD_WAIT_US.swap(0, Relaxed);
+    let translate_cpu_us = TRANSLATE_CPU_US.swap(0, Relaxed);
     tracing::info!(
         calls = AHEAD_CALLS.swap(0, Relaxed),
         lists = AHEAD_LISTS.swap(0, Relaxed),
         pending_at_api = AHEAD_PENDING.swap(0, Relaxed),
         pending_at_worker = AHEAD_LEFT.swap(0, Relaxed),
         worker_wait_ms_per_frame = worker_us as f64 / 120000.0,
+        translate_cpu_ms_per_frame = translate_cpu_us as f64 / 120000.0,
         waited_for_previous_detach = AHEAD_REPEATS.swap(0, Relaxed),
         translated_before_rewrite = AHEAD_REWRITES.swap(0, Relaxed),
         rewrite_wait_ms_per_frame = AHEAD_REWRITE_US.swap(0, Relaxed) as f64 / 120000.0,
@@ -1394,7 +1492,10 @@ pub(crate) fn defer_submission(lists: &[This]) -> Option<AheadRecordings> {
         return None;
     }
     let allow_value_order = ahead_value_order_on();
+    let per_table = table_mask_on();
+    let active_rewrite_mask = if per_table { ahead_rewriting_mask() } else { 0 };
     let mut pending = 0;
+    let mut batch_tables_mask = 0u128;
     for &l in lists {
         if !is_front(l) {
             return None;
@@ -1408,6 +1509,13 @@ pub(crate) fn defer_submission(lists: &[This]) -> Option<AheadRecordings> {
             if f.value_order && !allow_value_order {
                 AHEAD_VALUE_CALLS.fetch_add(1, Relaxed);
                 return None;
+            }
+            if f.reads_tables {
+                let mask = if per_table { f.tables_mask } else { u128::MAX };
+                if mask & active_rewrite_mask != 0 {
+                    return None;
+                }
+                batch_tables_mask |= mask;
             }
             pending += 1;
         }
@@ -1429,7 +1537,7 @@ pub(crate) fn defer_submission(lists: &[This]) -> Option<AheadRecordings> {
     let count = lists.len() as u64;
     AHEAD_PINNED.fetch_update(Relaxed, Relaxed, |n| (n + count <= MAX_PINNED).then_some(n + count)).ok()?;
     let mut batch = AheadRecordings(Vec::with_capacity(lists.len()), count);
-    let mut table_readers: Vec<std::sync::Weak<Recording>> = Vec::new();
+    let mut table_readers: Vec<(u128, std::sync::Weak<Recording>)> = Vec::new();
     for &l in lists {
         let f = front(l);
         let r = f.recording.as_ref()?;
@@ -1441,19 +1549,37 @@ pub(crate) fn defer_submission(lists: &[This]) -> Option<AheadRecordings> {
         // previous worker call, keep the original synchronous semantics.
         r.detach_pending.compare_exchange(false, true, AcqRel, Acquire).ok()?;
         if f.reads_tables && !r.done() {
-            table_readers.push(Arc::downgrade(r));
+            let mask = if per_table { f.tables_mask } else { u128::MAX };
+            if mask != 0 {
+                table_readers.push((mask, Arc::downgrade(r)));
+            }
         }
         batch.0.push(r.clone());
     }
     let backs: Vec<_> = batch.0.iter().map(|r| r.reserve_back()).collect();
     if !table_readers.is_empty() {
         let mut journal = held(&AHEAD_TRANSLATING);
-        if AHEAD_REWRITING.load(Acquire) || journal.len() + table_readers.len() > 4096 {
+        let conflict = AHEAD_REWRITING.load(Acquire)
+            || (per_table && (batch_tables_mask & ahead_rewriting_mask()) != 0);
+        if conflict || journal.len() + table_readers.len() > 4096 {
             return None;
         }
         journal.extend(table_readers);
     } else if AHEAD_REWRITING.load(Acquire) {
         return None;
+    }
+    // Stamp a monotonic submission deadline so Thin workers prioritize
+    // already-submitted batches in strict FIFO+LPT order ahead of future frames.
+    let seq = NEXT_SUBMIT_SEQ.fetch_add(1, Relaxed);
+    let mut woke = false;
+    for r in &batch.0 {
+        if !r.done() {
+            r.submit_seq.fetch_min(seq, Release);
+            woke = true;
+        }
+    }
+    if woke {
+        WORK.notify_all();
     }
     for &l in lists {
         // Reset/Release may drop the front immediately after Execute returns.
@@ -1475,7 +1601,7 @@ pub(crate) fn defer_submission(lists: &[This]) -> Option<AheadRecordings> {
 /// everything handed over to be translated cost the title's threads ~119 ms a
 /// frame at a heavy spot.)
 pub(crate) fn drain() -> Option<Rewriting> {
-    if on() && ahead_on() && !REWRITING.get() {
+    if on() && ahead_on() && !REWRITING.get() && !table_mask_on() {
         before_ahead_rewrite();
     }
     on().then(Rewriting::begin)
@@ -1532,7 +1658,7 @@ impl Drop for Rewriting {
         REWRITING.set(false);
         LOCKED.set(0);
         HELD.with_borrow_mut(Vec::clear);
-        AHEAD_REWRITING.store(false, Release);
+        clear_ahead_rewriting_bits();
     }
 }
 
@@ -1552,6 +1678,9 @@ pub(crate) fn table_writing(i: u32) {
     let table = i as usize % TABLES;
     if !REWRITING.get() || LOCKED.get() >> table & 1 != 0 {
         return;
+    }
+    if ahead_on() && table_mask_on() {
+        before_ahead_rewrite_table(table);
     }
     HELD.with_borrow_mut(|held| {
         let shards = &LOCKS[table][..lanes()];
@@ -1968,7 +2097,15 @@ extern "system" fn graphics_constants(this: This, slot: u32, count: u32, values:
 /// (`crate::tablefill::noted`, taken now: it is this thread's).
 fn bind_table(this: This, compute: bool, slot: u32, handle: u64) {
     let noted = crate::tablefill::noted(handle);
-    front(this).put(
+    let f = front(this);
+    if noted.is_none() && handle != 0 {
+        match crate::tablefill::persistent_index(handle) {
+            Some(Some(i)) => f.tables_mask |= 1u128 << (i as usize % TABLES),
+            Some(None) => {}
+            None => f.tables_mask = u128::MAX,
+        }
+    }
+    f.put(
         TABLE,
         &[u64::from(compute) | u64::from(noted.is_some()) << 1 | u64::from(slot) << 32, handle, noted.unwrap_or(0)],
     );
@@ -2447,6 +2584,41 @@ mod pool_tests {
         assert!(!f.reads_tables);
         f.put_with(TABLE, &[0, 0, 0], &[]);
         assert!(f.reads_tables);
+    }
+
+    #[test]
+    fn per_table_rewrite_mask_only_drains_matching_table_and_preserves_other_half() {
+        clear_ahead_rewriting_bits();
+        let rec_a = Arc::new(Recording::new(0));
+        let rec_b = Arc::new(Recording::new(0));
+        rec_a.done.store(false, Release);
+        rec_b.done.store(false, Release);
+        // Mark rec_a done so finish_pending completes immediately if extracted,
+        // while keeping rec_b pending to verify rec_b stays in AHEAD_TRANSLATING
+        // when only table 3 (not table 7) is rewritten!
+        let rec_a_done = Arc::new(Recording::new(0));
+        rec_a_done.done.store(true, Release);
+        let mask_a = 1u128 << 3;
+        let mask_b = 1u128 << 7;
+        {
+            let mut j = held(&AHEAD_TRANSLATING);
+            j.clear();
+            j.push((mask_a, Arc::downgrade(&rec_a_done)));
+            j.push((mask_b, Arc::downgrade(&rec_b)));
+        }
+        before_ahead_rewrite_table(3);
+        assert_ne!(ahead_rewriting_mask() & mask_a, 0);
+        assert_eq!(ahead_rewriting_mask() & mask_b, 0);
+        {
+            let j = held(&AHEAD_TRANSLATING);
+            assert_eq!(j.len(), 1);
+            assert_eq!(j[0].0, mask_b);
+            assert!(j[0].1.upgrade().is_some_and(|r| Arc::ptr_eq(&r, &rec_b)));
+        }
+        clear_ahead_rewriting_bits();
+        assert_eq!(ahead_rewriting_mask(), 0);
+        held(&AHEAD_TRANSLATING).clear();
+        let _ = rec_a;
     }
 
     #[test]

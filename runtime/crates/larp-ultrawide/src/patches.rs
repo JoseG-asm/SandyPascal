@@ -35,7 +35,7 @@ fn f32b(v: f64) -> [u8; 4] {
     (v as f32).to_le_bytes()
 }
 fn rel(target: usize, next: usize) -> [u8; 4] {
-    (target as i64 - next as i64).to_le_bytes()[..4].try_into().unwrap()
+    (target as i64).wrapping_sub(next as i64).to_le_bytes()[..4].try_into().unwrap()
 }
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
@@ -507,16 +507,16 @@ struct Asm { at: usize, c: Vec<u8>, labels: Vec<(&'static str, usize)>, fix: Vec
 impl Asm {
     fn b(&mut self, h: &str) -> &mut Self { self.c.extend(hex(h)); self }
     fn d(&mut self, v: u32) -> &mut Self { self.c.extend(v.to_le_bytes()); self }
-    fn to(&mut self, rva: usize) -> &mut Self { let n = self.at + self.c.len() + 4; self.c.extend(rel(rva, n)); self }
+    fn to(&mut self, rva: usize) -> &mut Self { let n = self.at.wrapping_add(self.c.len()).wrapping_add(4); self.c.extend(rel(rva, n)); self }
     fn j(&mut self, op: &str, l: &'static str) -> &mut Self { self.b(op); self.fix.push((self.c.len(), l)); self.c.extend([0; 4]); self }
     fn l(&mut self, l: &'static str) -> &mut Self { self.labels.push((l, self.c.len())); self }
     /// disp32 to `rva` for an instruction that has one imm8 after the displacement
-    fn to_imm(&mut self, rva: usize) -> &mut Self { let n = self.at + self.c.len() + 5; self.c.extend(rel(rva, n)); self }
+    fn to_imm(&mut self, rva: usize) -> &mut Self { let n = self.at.wrapping_add(self.c.len()).wrapping_add(5); self.c.extend(rel(rva, n)); self }
     /// cmp byte [rip+rva], 0
     fn cmp0(&mut self, rva: usize) -> &mut Self { self.cmp_b(rva, 0) }
     /// cmp byte [rip+rva], imm8
-    fn cmp_b(&mut self, rva: usize, imm: u8) -> &mut Self { self.b("803d"); let n = self.at + self.c.len() + 5; self.c.extend(rel(rva, n)); self.c.push(imm); self }
-    fn rva(&self, l: &str) -> usize { self.at + self.labels.iter().find(|x| x.0 == l).unwrap().1 }
+    fn cmp_b(&mut self, rva: usize, imm: u8) -> &mut Self { self.b("803d"); let n = self.at.wrapping_add(self.c.len()).wrapping_add(5); self.c.extend(rel(rva, n)); self.c.push(imm); self }
+    fn rva(&self, l: &str) -> usize { self.at.wrapping_add(self.labels.iter().find(|x| x.0 == l).unwrap().1) }
     fn resolve(&mut self) {
         for (p, l) in std::mem::take(&mut self.fix) {
             let t = self.labels.iter().find(|x| x.0 == l).unwrap_or_else(|| panic!("label {l}")).1;
@@ -541,13 +541,13 @@ impl Asm {
 /// every movie's render target and viewport for it and draws it back over the screen. 1: everything native.
 /// 2: like 0, but only threads inside a hud/minimap update.
 fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
-    let (tids, gs, off) = (at, at + 0x20, at + 0x28);
+    let (tids, gs, off) = (at, at.wrapping_add(0x20), at.wrapping_add(0x28));
     let r = |v: f64| v.round() as u32;
     let mut a = Asm { at, c: vec![0; 0x20], labels: vec![], fix: vec![] };
     a.d(r(w as f64 * k)).d(r(h as f64 * k)).c.resize(0x80, 0);
     // chk: ZF = the current thread is in a hud/minimap update. Keeps every register but the flags.
     a.l("chk").b("50").b("658b042548000000"); // push rax; mov eax, gs:[0x48] (thread id)
-    for i in 0..8 { a.b("3b05").to(tids + 4 * i).j("0f84", "chk_y"); }
+    for i in 0..8 { a.b("3b05").to(tids.wrapping_add(4 * i)).j("0f84", "chk_y"); }
     a.b("58c3").l("chk_y").b("58c3");
     // HUD_UPDATE entry: hud/minimap wrappers run the original with this thread's id in a free slot.
     let upd = "5657534883ec30";
@@ -580,11 +580,11 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
         let d = if n == 10 { 5 } else { n - 4 }; // vpinsrd carries an imm8 after the displacement
         let target = (site + n).wrapping_add_signed(i32::from_le_bytes(ins[d..d + 4].try_into().unwrap()) as isize);
         assert!(target == UI_SIZE || target == UI_SIZE + 4, "{site:#x}");
-        let stub = at + a.c.len();
+        let stub = at.wrapping_add(a.c.len());
         // per-site labels: the three forward jumps are patched by hand below
         a.b("9c"); // pushfq
         // debug builds only (--features sitex): a set byte at +0x30 + index keeps this read native (notes/tools/sitex.py)
-        let j3 = cfg!(feature = "sitex").then(|| { a.cmp0(at + 0x30 + idx).b("0f85").d(0); a.c.len() });
+        let j3 = cfg!(feature = "sitex").then(|| { a.cmp0(at.wrapping_add(0x30 + idx)).b("0f85").d(0); a.c.len() });
         a.cmp0(off).b("0f84").d(0); // cmp byte [off], 0; je scaled
         let j0 = a.c.len();
         a.b("803d").to_imm(off).b("02").b("0f85").d(0); // cmp byte [off], 2; jne native
@@ -592,14 +592,14 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
         let chk = a.rva("chk");
         a.b("e8").to(chk).b("0f85").d(0); // call chk; jne native
         let j2 = a.c.len();
-        for (i, src) in [gs + target - UI_SIZE, target].into_iter().enumerate() {
+        for (i, src) in [gs.wrapping_add(target - UI_SIZE), target].into_iter().enumerate() {
             let here = a.c.len();
             let set = |a: &mut Asm, j: usize| a.c[j - 4..j].copy_from_slice(&((here - j) as u32).to_le_bytes());
             if i == 0 { set(&mut a, j0); } else { set(&mut a, j1); set(&mut a, j2); if let Some(j3) = j3 { set(&mut a, j3); } }
             a.b("9d"); // popfq
             let s = a.c.len();
             a.c.extend(&ins);
-            let next = at + a.c.len();
+            let next = at.wrapping_add(a.c.len());
             a.c[s + d..s + d + 4].copy_from_slice(&rel(src, next));
             a.b("e9").to(site + n);
         }
@@ -668,7 +668,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
     let pair = |x: u32, y: u32| (x as f32).to_bits() as u64 | ((y as f32).to_bits() as u64) << 32;
     let mut hook = |a: &mut Asm, (site, bytes): (usize, &str)| {
         let mut j = vec![0xe9];
-        j.extend(rel(a.at + a.c.len(), site + 5));
+        j.extend(rel(a.at.wrapping_add(a.c.len()), site + 5));
         j.resize(bytes.len() / 2, 0x90);
         p.push((site, hex(bytes), j));
     };
@@ -751,15 +751,43 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
     a.l("map_is").c.extend(f32b(1.0 / s));
 }
 
-/// Fresh executable memory within rel32 reach above the game image.
+/// Fresh executable memory within rel32 reach above or below the game image.
+/// Searching below `base` as a fallback fixes HUD-scale stub allocation when
+/// Windows maps `game_scarlett_master.exe` near the top of 47-bit user VA space
+/// (e.g. `0x7ffff4f80000`, where `base + size` overflows `0x7fff_ffff_0000`).
 fn alloc_near(base: usize, read: Read, bytes: usize) -> Option<usize> {
+    const USER_VA_TOP: usize = 0x7fff_ffff_0000;
+    const REL32_SAFE: usize = 0x7e00_0000;
+    const STEP: usize = 0x10000;
     let pe = u32::from_le_bytes(read(0x3c, 4)?.try_into().ok()?) as usize;
     let size = u32::from_le_bytes(read(pe + 0x50, 4)?.try_into().ok()?) as usize;
-    let start = (base + size + 0xffff) & !0xffff;
-    (0..0x4000).map(|i| start + i * 0x10000).find_map(|a| {
-        let p = unsafe { VirtualAlloc(a as *mut c_void, bytes, 0x3000, 0x40) }; // commit|reserve, rwx
-        (!p.is_null()).then_some(p as usize)
-    })
+    let start_above = base.saturating_add(size).saturating_add(0xffff) & !0xffff;
+    let max_above = base.saturating_add(REL32_SAFE).min(USER_VA_TOP).saturating_sub(bytes);
+    if start_above <= max_above {
+        if let Some(found) = (0..0x4000)
+            .map(|i| start_above.saturating_add(i * STEP))
+            .take_while(|&a| a <= max_above)
+            .find_map(|a| {
+                let p = unsafe { VirtualAlloc(a as *mut c_void, bytes, 0x3000, 0x40) }; // commit|reserve, rwx
+                (!p.is_null()).then_some(p as usize)
+            })
+        {
+            return Some(found);
+        }
+    }
+    let bytes_aligned = bytes.saturating_add(0xffff) & !0xffff;
+    let start_below = (base & !0xffff).checked_sub(bytes_aligned)?;
+    let min_below = base.saturating_add(size).saturating_sub(REL32_SAFE).max(STEP);
+    if start_below < min_below {
+        return None;
+    }
+    (0..0x4000)
+        .filter_map(|i| start_below.checked_sub(i * STEP))
+        .take_while(|&a| a >= min_below)
+        .find_map(|a| {
+            let p = unsafe { VirtualAlloc(a as *mut c_void, bytes, 0x3000, 0x40) }; // commit|reserve, rwx
+            (!p.is_null()).then_some(p as usize)
+        })
 }
 
 /// Camera field of view multiplier.
@@ -1083,7 +1111,7 @@ pub fn memory_patcher(o: Options) {
             // peek(), not a raw read: a plain read here crashed (0xc0000005) on Dar***.
             if m.state == 0x1000 && m.base == m.alloc && m.base != own && m.size >= 0x1000 && peek(m.base, 2).is_some_and(|b| b == b"MZ") {
                 let base = m.base;
-                let read = |rva: usize, n: usize| -> Option<Vec<u8>> { peek(base + rva, n) };
+                let read = |rva: usize, n: usize| -> Option<Vec<u8>> { peek(base.wrapping_add(rva), n) };
                 let Some(id) = image_id(&read).filter(|id| id.1 >= GAME_MIN_SIZE) else { addr = m.base + m.size.max(0x1000); continue };
                 let ok = match seen.iter().find(|s| s.0 == base && s.1 == id) {
                     Some(&(_, _, ok)) => ok,
@@ -1099,14 +1127,14 @@ pub fn memory_patcher(o: Options) {
                     hud_mem = alloc_near(base, &read, HUD_MEM).map(|m| (base, m));
                     if hud_mem.is_none() { eprintln!("uw: no memory near the game for the HUD scale"); }
                 }
-                let hud_at = hud_mem.filter(|h| h.0 == base).map(|h| h.1 - base);
+                let hud_at = hud_mem.filter(|h| h.0 == base).map(|h| h.1.wrapping_sub(base));
                 // VODKA (`hosted`) grows the page pool itself.
                 if !pages_tried && !o.hosted && pool_px(&o).is_some() && read(0x1d488b1, 5) == Some(hex("be602c0000")) {
                     pages_tried = true;
                     pages_mem = alloc_near(base, &read, PAGES_MEM).map(|m| (base, m));
                     if pages_mem.is_none() { eprintln!("uw: no memory near the game for the page pool"); }
                 }
-                let pages_at = pages_mem.filter(|h| h.0 == base).map(|h| h.1 - base);
+                let pages_at = pages_mem.filter(|h| h.0 == base).map(|h| h.1.wrapping_sub(base));
                 // native: disable_upscaling, or the game's render scale is 1.0 already (a fork's VICTORY_RENDER_SCALE=1)
                 let native = o.disable_upscaling != DisableUpscaling::Off || full_render_scale(&read).is_some_and(|p| p.is_empty());
                 let mut extra = memory_only(&o, hud_at, pages_at);
@@ -1129,10 +1157,11 @@ pub fn memory_patcher(o: Options) {
                     tiles::GAME.store(base, std::sync::atomic::Ordering::Relaxed);
                     for (at, _, new) in &list {
                         let mut old = 0u32;
+                        let dst = base.wrapping_add(*at);
                         unsafe {
-                            VirtualProtect((base + at) as *mut c_void, new.len(), 0x40, &mut old);
-                            std::ptr::copy_nonoverlapping(new.as_ptr(), (base + at) as *mut u8, new.len());
-                            VirtualProtect((base + at) as *mut c_void, new.len(), old, &mut old);
+                            VirtualProtect(dst as *mut c_void, new.len(), 0x40, &mut old);
+                            std::ptr::copy_nonoverlapping(new.as_ptr(), dst as *mut u8, new.len());
+                            VirtualProtect(dst as *mut c_void, new.len(), old, &mut old);
                         }
                     }
                     GATE.finish();
@@ -1390,6 +1419,28 @@ mod pool_tests {
         assert!(!hosted.iter().any(|p| capacity(p.0)), "{:x?}", hosted.iter().map(|p| p.0).collect::<Vec<_>>());
         // The resolution and aspect patches are still made.
         assert!(hosted.iter().any(|p| p.0 == 0x224352b) && hosted.iter().any(|p| p.0 == super::FALLBACK));
+    }
+
+    #[test]
+    fn hud_stubs_work_below_high_image_base() {
+        // Simulate game_scarlett_master.exe mapped at 0x7ffff4f80000 with HUD stub
+        // allocated 16 MiB below base (wrapped negative RVA).
+        let base: usize = 0x7fff_f4f8_0000;
+        let stub_mem: usize = base - 0x0100_0000;
+        let hud_at = stub_mem.wrapping_sub(base);
+        assert_eq!(base.wrapping_add(hud_at), stub_mem);
+        let (code, patches) = super::hud_stubs(1280, 800, 3.0, hud_at);
+        assert!(code.len() <= super::HUD_MEM);
+        // Verify the HUD_UPDATE jump lands back inside stub_mem..stub_mem+code.len()
+        let upd = patches.iter().find(|p| p.0 == super::HUD_UPDATE).expect("HUD_UPDATE patch");
+        assert_eq!(upd.2[0], 0xe9);
+        let disp = i32::from_le_bytes(upd.2[1..5].try_into().unwrap()) as isize;
+        let target = (base + super::HUD_UPDATE + 5).wrapping_add_signed(disp);
+        assert!(
+            target >= stub_mem && target < stub_mem + code.len(),
+            "HUD_UPDATE jmp landed at {target:#x}, expected inside {stub_mem:#x}..{:#x}",
+            stub_mem + code.len()
+        );
     }
 }
 

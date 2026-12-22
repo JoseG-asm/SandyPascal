@@ -55,7 +55,7 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::wants_native_inputs()
+    !OFF.load(Ordering::Relaxed) && crate::dlssfg::wants_hudless()
 }
 
 /// The host textures of the last presents (their addresses): the textures

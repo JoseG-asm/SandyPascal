@@ -5,11 +5,11 @@
 
 **A Windows launcher for GTA VI with support for older CPUs and GPUs**
 
-Windows x64 &nbsp; · &nbsp; v1.0.4 Beta &nbsp; · &nbsp; English / Русский
+Windows x64 &nbsp; · &nbsp; v1.0.5 Beta &nbsp; · &nbsp; English / Русский
 
-### [Download SandyPascal.exe](https://github.com/alerthw/SandyPascal/releases/download/v1.0.4/SandyPascal.exe)
+### [Download SandyPascal.exe](https://github.com/alerthw/SandyPascal/releases/download/v1.0.5/SandyPascal.exe)
 
-[Portable ZIP](https://github.com/alerthw/SandyPascal/releases/download/v1.0.4/SandyPascal-v1.0.4-win64.zip) &nbsp; · &nbsp; [Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v1.0.4) &nbsp; · &nbsp; [Русская инструкция](README.ru.md)
+[Portable ZIP](https://github.com/alerthw/SandyPascal/releases/download/v1.0.5/SandyPascal-v1.0.5-win64.zip) &nbsp; · &nbsp; [Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v1.0.5) &nbsp; · &nbsp; [Русская инструкция](README.ru.md)
 </div>
 
 ![SandyPascal home screen](docs/home-en.png)
@@ -18,13 +18,13 @@ SandyPascal pairs a graphical launcher with an adapted VODKA runtime. It can tra
 
 **Bring your own game files.** The supported target is the Series S build **1.0.2.1** with accessible game files. This unofficial project is independent of Rockstar Games and Take-Two.
 
-## Updating to 1.0.4
+## Updating to 1.0.5
 
-Open the new single EXE or extract the full ZIP into a fresh folder. Keep the launcher, runtime and shader pack together. Existing v1.0.3 shader and DirectStorage caches are reused automatically with zero rebuild. Auto now uses a safe single graphics queue (`LARP_ASYNC_COMPUTE=0`) across NVIDIA Pascal/Blackwell, AMD and Intel GPUs to prevent `0x887A0001` cutscene crashes, keeps all ray-tracing skip guards off so 3D scenes never render black, scales worker threads and VRAM/RAM budgets for 4–32+ thread CPUs, and adds the Hybrid 12 optimizations plus the redesigned in-game F10 overlay with 9 safe presets and `24/25/28` FPS caps. Run `SandyPascal.exe --preflight` from the extracted ZIP to check the hardware profile, runtime version and shader hashes without starting the game.
+Open the new single EXE or extract the full ZIP into a fresh folder. Keep the launcher, runtime and shader pack together. Existing v1.0.3 and v1.0.4 shader and DirectStorage caches are reused automatically with zero rebuild. **v1.0.5** fixes Intel Arc + 16 GB RAM startup stalls and RAM exhaustion (enabling selective lazy startup ~2,000–2,500 pipelines instead of 83,489, drawn-only PSO preloading, 2-worker Intel Arc cap, and 1-worker critical-RAM throttling), fixes misaligned 16:10 / ultrawide HUD scaling when Windows maps the game near `0x7ffff4f80000` (allocating HUD stubs below the image when above overflows), fixes in-world black/unloaded character & world pipelines (keeping on-screen requested pipeline workers alive at 0% idle CPU instead of dropping to 1 thread), removes spurious `<5` subrender clamp warnings, and ships the **Hybrid 13.2** runtime optimizations (per-table rewrite barrier `0.00 ms`, smoothed VRAM compaction with `no_room=0`, queue run coalescing, unified prelude command list, HUD-less FSR Frame Generation with high-resolution waitable timer pacer, and improved dim indoor chroma-scrub). Run `SandyPascal.exe --preflight` from the extracted ZIP to check the hardware profile, runtime version and shader hashes without starting the game.
 
 ## Play in three steps
 
-1. **[Download and open SandyPascal.exe](https://github.com/alerthw/SandyPascal/releases/download/v1.0.4/SandyPascal.exe).** It includes the runtime and unpacks it locally on first use. No separate launcher files or administrator setup are required.
+1. **[Download and open SandyPascal.exe](https://github.com/alerthw/SandyPascal/releases/download/v1.0.5/SandyPascal.exe).** It includes the runtime and unpacks it locally on first use. No separate launcher files or administrator setup are required.
 2. **Connect your game.** Check the folder found by the launcher. To skip the search, click **Choose file…** and select **game_scarlett_master.exe**. Leave the hardware options on **Auto** and click **Confirm and continue**.
 3. **Click Play.** The launcher remembers your selection on this PC. The first run can take longer while shaders and pipelines are prepared.
 
@@ -54,7 +54,7 @@ Screenshots use a test profile. Your hardware and game path will differ.
 - **Multiple installations?** Select the intended folder in the path field. To switch later, use **Game folder & profile**. The launcher checks nearby folders and local fixed drives, skipping system folders. It does not move game files.
 - **Missing files?** Check the pack folder and RPF archives beside the game executable. Use **Check installation** for diagnostics.
 - **Updating from 1.0.0?** Run the new standalone EXE directly or extract the new portable ZIP into a fresh folder. Both use the same local profile. Back up important data before changing builds.
-- **Privacy and storage.** Profiles, cache, logs and game data live under %LOCALAPPDATA%\SandyPascalEdition. The standalone build stores its components under versions\1.0.4 there. Only install trusted plugins in runtime/mods.
+- **Privacy and storage.** Profiles, cache, logs and game data live under %LOCALAPPDATA%\SandyPascalEdition. The standalone build stores its components under versions\1.0.5 there. Only install trusted plugins in runtime/mods.
 - **Found a problem?** [Open an issue](https://github.com/alerthw/SandyPascal/issues/new) with your Windows version, CPU, GPU, driver and reproduction steps. Remove personal paths and identifiers from logs. Do not upload saves or game files.
 
 ### Beta limitations

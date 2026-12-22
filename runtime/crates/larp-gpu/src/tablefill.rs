@@ -110,6 +110,20 @@ pub(crate) fn unfilled(table: u64) -> Described {
     persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
 }
 
+/// Lock-free classification of `table` against the title's persistent tables:
+/// - `None`: the persistent table array has not been initialized yet (caller
+///   must assume any persistent table could match).
+/// - `Some(Some(i))`: `table` is persistent table `i`.
+/// - `Some(None)`: `table` is definitely not a persistent table (transient or null).
+#[inline]
+pub(crate) fn persistent_index(table: u64) -> Option<Option<u32>> {
+    let p = persistent()?;
+    if table < p.low || table >= p.high {
+        return Some(None);
+    }
+    Some(p.at(table))
+}
+
 /// The size in slots of the table `described` describes, with its entries
 /// put into `out` (each its index in the table, its class at
 /// [`CLASS_SHIFT`]), read from its layout now. None for no description or

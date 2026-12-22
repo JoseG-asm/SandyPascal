@@ -114,14 +114,17 @@ fn scale_env(scale: &str) -> &'static str {
     }
 }
 fn tune_threads(cores: u64, threads: u64, _emulated_cpu: bool) -> (u64, u64) {
+    // `vodka::subrender` clamps values below native BUILT=5; keep 5 on <=12T
+    // CPUs (no warning, zero extra recording thread overhead) and 6 on 16T
+    // (disables async-compute queue splits: 8 submissions/frame, 0 audio drops).
     if threads <= 4 {
-        (3, 2)
+        (5, 2)
     } else if cores <= 5 || threads <= 8 {
-        (4, 4)
+        (5, 4)
     } else if cores <= 7 || threads <= 12 {
         (5, 5)
     } else if cores <= 9 || threads <= 16 {
-        (6, 7)
+        (6, 6)
     } else {
         (7, 8)
     }
@@ -188,8 +191,14 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     // (eliminates DXGI_ERROR_INVALID_CALL 0x887A0001 on Pascal GTX 10xx,
     // Blackwell RTX 50xx, AMD, and Intel). Users can opt in via Custom mode.
     let nvidia = number(&g["vendor"]) == 0x10de;
+    let intel = number(&g["vendor"]) == 0x8086;
     let async_compute = false;
     let pascal = nvidia && mesh == "emulated" && g["mesh"] == false;
+    // Selective startup compilation (~2,000-2,500 essential compute/drawn PSOs
+    // instead of all 83,489) prevents multi-hour stalls and 16 GB RAM exhaustion
+    // on Intel Arc, AMD, Pascal, <=6 GB VRAM, and <=16 GB RAM systems (Issue #4).
+    let lazy = pascal || low || intel || !nvidia || (ram > 0 && ram <= 20_000);
+    let preload_no_depth = if intel || low || (ram > 0 && ram <= 20_000) { "drawn" } else { "auto" };
     let audio_dedicated_core = cores >= 6 && threads >= 12;
     let dsp_mode = if threads <= 4 { "sync" } else { "async" };
     let driver_cache_trim = ram > 0 && ram <= 20_000;
@@ -217,7 +226,15 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     .map(|p| p.1)
     .unwrap_or("1280x720");
     let workers = threads.saturating_sub(if limited { 3 } else { 2 }).clamp(1, 24).min(cores);
-    let workers = if low || !nvidia { workers.min(4) } else { workers };
+    // Intel Arc's IGC shader compiler uses heavy per-worker LLVM heaps; cap at 2
+    // concurrent startup compilers on <=16 GB RAM so Windows never pagefile-thrashes.
+    let workers = if intel && (ram == 0 || ram <= 20_000) {
+        workers.min(2)
+    } else if low || !nvidia {
+        workers.min(4)
+    } else {
+        workers
+    };
     let world = if limited || low || !nvidia { 1 } else { (cores / 4).clamp(1, 2) };
     let scale_num = if scale == "F10" { "F10" } else { scale_env(scale) };
     Ok(json!({
@@ -231,6 +248,8 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         "thin": thin,
         "async_compute": async_compute,
         "pascal": pascal,
+        "lazy": lazy,
+        "preload_no_depth": preload_no_depth,
         "audio_dedicated_core": audio_dedicated_core,
         "dsp_mode": dsp_mode,
         "driver_cache_trim": driver_cache_trim,
@@ -350,12 +369,14 @@ pub fn cache(p: &Paths, plan: &Plan) -> PathBuf {
         text(&v["cpu"]),
         text(&v["mesh"])
     );
-    // Reuse an existing v1.0.3 warm shader & dstorage cache on upgrade (0% rebuild).
-    let prev = p.local_root.join("cache").join(format!("v103-{suffix}"));
-    if prev.is_dir() {
-        return prev;
+    // Reuse an existing v1.0.3 or v1.0.4 warm shader & dstorage cache on upgrade (0% rebuild).
+    for prefix in ["v103", "v104"] {
+        let prev = p.local_root.join("cache").join(format!("{prefix}-{suffix}"));
+        if prev.is_dir() {
+            return prev;
+        }
     }
-    p.local_root.join("cache").join(format!("v104-{suffix}"))
+    p.local_root.join("cache").join(format!("v105-{suffix}"))
 }
 pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
     let a = &plan.0;
@@ -376,13 +397,15 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             cmd.env("LARP_RESOLUTION", r.value);
         }
     } else {
+        if a["lazy"] == true {
+            cmd.env("LARP_LAZY_PIPELINES", "1");
+        }
+        cmd.env("LARP_PRELOAD_NO_DEPTH", text(&a["preload_no_depth"]));
         if a["pascal"] == true {
-            cmd.env("LARP_LAZY_PIPELINES", "1")
-                .env("LARP_MESH_SEGMENTS", "2")
+            cmd.env("LARP_MESH_SEGMENTS", "2")
                 .env("LARP_MESH_EXPANSION_MB", a["mesh_scratch_mb"].to_string())
-                .env("LARP_MESH_EST_GROUPS", "10")
+                .env("LARP_MESH_EST_GROUPS", "12")
                 .env("LARP_ELIDE_READ_ONLY_CS", "1")
-                .env("LARP_SEND_AS_PREPARED_MIN_WEIGHT", "512")
                 .env("LARP_SKIP_SHADOW_MESH", "pascal");
         } else {
             cmd.env("LARP_SKIP_SHADOW_MESH", "0");
@@ -395,6 +418,12 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             .env("LARP_DEFER_LISTS", "1")
             .env("LARP_THIN_SUBMIT_AHEAD", "1")
             .env("LARP_THIN_AHEAD_VALUE_ORDER", "1")
+            .env("LARP_THIN_TABLE_MASK", "1")
+            .env("LARP_QUEUE_COALESCE", "1")
+            .env("LARP_UNIFIED_PRELUDE", "1")
+            .env("LARP_FSR_HUDLESS", "1")
+            .env("LARP_FSR_PACER_TIMER", "1")
+            .env("LARP_SEND_AS_PREPARED", "0")
             .env("LARP_SPARSE_NO_HAZARD", "1")
             .env("LARP_SPARSE_UNMAP_BUDGET", "16")
             .env("LARP_OPT_RELEASE_HELD", "1")
@@ -517,7 +546,9 @@ fn profiles_by_vendor_and_capabilities() {
         assert_eq!(a["gpu"]["id"], "real");
         assert_eq!(a["async_compute"], async_ok);
         assert_eq!(a["pascal"], pascal);
-        assert_eq!(a["subrender"], 3);
+        assert_eq!(a["lazy"], true);
+        assert_eq!(a["preload_no_depth"], "drawn");
+        assert_eq!(a["subrender"], 5);
         assert_eq!(a["thin"], 2);
         assert_eq!(a["world"], 1);
         assert_eq!(a["audio_dedicated_core"], false);
@@ -535,10 +566,23 @@ fn profiles_by_vendor_and_capabilities() {
         h["gpus"][1]["wave"] = json!(false);
         assert!(derive(&h,&c).is_err());
     }
-    assert_eq!(tune_threads(4, 4, true), (3, 2));
-    assert_eq!(tune_threads(4, 8, true), (4, 4));
+    // Intel Arc A380 + i5-12400F + 16 GB RAM (GitHub Issue #4):
+    // must enable lazy startup, drawn-only preload, and cap startup workers to 2.
+    let arc = json!({"avx":true,"native":true,"cores":6,"threads":12,"ram":16384,
+        "storage":[{"free":80000},{"free":80000}],
+        "gpus":[{"id":"arc","name":"Intel(R) Arc(TM) A380 Graphics","vendor":0x8086,"dx12":true,"sm":102,"wave":true,"mesh":true,"vram":6144,"uma":false}]});
+    let arc_plan = derive(&arc, &c).unwrap();
+    assert_eq!(arc_plan["arch"], "Alchemist");
+    assert_eq!(arc_plan["lazy"], true);
+    assert_eq!(arc_plan["preload_no_depth"], "drawn");
+    assert_eq!(arc_plan["workers"], 2);
+    assert_eq!(arc_plan["subrender"], 5);
+    assert_eq!(arc_plan["thin"], 5);
+
+    assert_eq!(tune_threads(4, 4, true), (5, 2));
+    assert_eq!(tune_threads(4, 8, true), (5, 4));
     assert_eq!(tune_threads(6, 12, false), (5, 5));
-    assert_eq!(tune_threads(8, 16, true), (6, 7));
+    assert_eq!(tune_threads(8, 16, true), (6, 6));
     assert_eq!(tune_threads(12, 24, false), (7, 8));
 }
 

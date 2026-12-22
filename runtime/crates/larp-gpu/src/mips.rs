@@ -229,7 +229,7 @@
 //! store; levels detiled again that differ from what filled the found
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 
@@ -1351,7 +1351,7 @@ pub fn landed(into: Destination, ok: bool) {
 /// The drain still resolves every reference and owns the command order.
 /// Adapted from larpcity/larp#5698, including VODKA's GPU detile ops.
 pub(crate) fn prepare_burst(ops: &[Op]) {
-    const MIN_BATCH: usize = 64;
+    const MIN_BATCH: usize = 16;
     if ops.len() < MIN_BATCH {
         return;
     }
@@ -2249,15 +2249,22 @@ pub(crate) fn submission() {
 // `LARP_COMPACT_TEXTURES=0` opts out of the compaction (read once), which
 // is on by default, so it can be A/B benchmarked.
 
-/// The most bytes and textures moved at one look.
-const COMPACT_MOST_BYTES: u64 = 32 << 20;
-const COMPACT_MOST_TEXTURES: usize = 48;
+/// The most bytes and textures moved at one look (capped smoothly so
+/// compaction never causes 25-30 ms frame hitches on 8 GB GPUs).
+const COMPACT_MOST_BYTES: u64 = 4 << 20;
+const COMPACT_MOST_TEXTURES: usize = 8;
 /// The most sparse heaps looked at, and what a heap holds at most to be one
 /// (thousandths of its size).
-const COMPACT_HEAPS: usize = 64;
+const COMPACT_HEAPS: usize = 32;
 const SPARSE_MILLI: u64 = 500;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
+
+/// Adaptive cadence & backoff for [`check_compaction`] so 8 GB cards hovering
+/// near `target_mb` do not scan every texture handle and thrash `no_room`
+/// on every single frame.
+static NEXT_COMPACT_FRAME: AtomicU64 = AtomicU64::new(0);
+static COMPACT_BACKOFF: AtomicU64 = AtomicU64::new(0);
 
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
@@ -2305,23 +2312,46 @@ fn check_compaction() {
         std::env::var("LARP_COMPACT_TEXTURES")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
     });
+    let frame = crate::frame::current();
+    if !always && frame < NEXT_COMPACT_FRAME.load(Relaxed) {
+        return;
+    }
     let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
-    let Some(card_over) = compaction_pressure(figures, always) else { return };
+    let Some(card_over) = compaction_pressure(figures, always) else {
+        COMPACT_BACKOFF.store(0, Relaxed);
+        return;
+    };
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
     if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
+        COMPACT_BACKOFF.store(0, Relaxed);
+        NEXT_COMPACT_FRAME.store(frame.saturating_add(16), Relaxed);
         return;
     }
     let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
     if sparse.is_empty() || free == 0 {
+        NEXT_COMPACT_FRAME.store(frame.saturating_add(16), Relaxed);
         return;
     }
-    // Under pressure we can retry on the next frame if a worker is
+    // Under pressure we can retry on the next tick if a worker is
     // publishing a change. Never stall a submission for optional upkeep.
     if let Ok(mut guard) = MIPS.try_lock()
         && let Some(m) = guard.as_mut()
     {
-        compact(m, &sparse);
+        let (moved, refused) = compact(m, &sparse);
+        let base_wait: u64 = if card_over { 8 } else { 16 };
+        let wait = if moved == 0 && refused >= COMPACT_MOST_REFUSED {
+            // Fuller heaps have no room right now: back off exponentially up to 64 frames
+            // instead of burning 4-7 ms scanning every handle on every frame.
+            let prev = COMPACT_BACKOFF.load(Relaxed).max(base_wait);
+            let next = (prev.saturating_mul(2)).min(64);
+            COMPACT_BACKOFF.store(next, Relaxed);
+            next
+        } else {
+            COMPACT_BACKOFF.store(0, Relaxed);
+            base_wait
+        };
+        NEXT_COMPACT_FRAME.store(frame.saturating_add(wait), Relaxed);
     }
 }
 
@@ -2333,8 +2363,8 @@ fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool
     }
 }
 
-fn compact(m: &mut Mips, sparse: &[u64]) {
-    let Some(host) = crate::host::host() else { return };
+fn compact(m: &mut Mips, sparse: &[u64]) -> (usize, u32) {
+    let Some(host) = crate::host::host() else { return (0, 0) };
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
     // Kept textures there go first: nothing shows them.
     let frame = crate::frame::current();
@@ -2347,8 +2377,8 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         name: Option<Name>,
         handles: Vec<u64>,
     }
-    let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
-    let mut blocked: HashSet<*const Hosted> = HashSet::new();
+    let mut groups: crate::host::FastMap<*const Hosted, Group> = crate::host::FastMap::default();
+    let mut blocked: crate::host::FastSet<*const Hosted> = crate::host::FastSet::default();
     for (index, slot) in m.slots.iter().enumerate() {
         let Some(r) = slot.record.as_ref() else { continue };
         let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
@@ -2415,6 +2445,7 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
     }
     COMPACTED[0].fetch_add(moved as u64, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
+    (moved, refused)
 }
 
 /// The compaction since the start (the budget's line, `crate::cardmem`):

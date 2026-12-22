@@ -344,22 +344,23 @@ float3 tame_miss_spike(float3 c, out bool modified) {
     }
 #endif
     float peak = max(c.r, max(c.g, c.b));
-    // Scrub dim, heavily saturated BVH-miss rainbow blotches on night glass /
-    // car windows (`AlphaSky` / `RayMiss`), while keeping daytime sky/water
-    // colors and bright night neon/taillight reflections untouched.
+    // Scrub dim, heavily saturated BVH-miss rainbow/acid blotches on night glass /
+    // car windows AND inside dark daytime interiors (`AlphaSky` / `RayMiss`), while
+    // keeping daytime sky/water colors and bright neon/taillight reflections untouched.
     if (chroma_scrub > 0.5 && peak > 1e-4) {
-        float dark = 1.0 - smoothstep(0.03, 0.14, world[3].a);
-        if (dark > 0.01) {
-            float min_c = min(c.r, min(c.g, c.b));
-            float sat = (peak - min_c) / max(peak, 1e-5);
-            float dim_mask = 1.0 - smoothstep(0.20, 0.45, peak);
-            float pull = dark * dim_mask * saturate((sat - 0.28) / 0.35) * 0.90;
-            if (pull > 0.01) {
-                float l = dot(c, LUMA);
-                c = lerp(c, l.xxx, pull);
-                peak = max(c.r, max(c.g, c.b));
-                modified = true;
-            }
+        float night = 1.0 - smoothstep(0.03, 0.14, world[3].a);
+        float min_c = min(c.r, min(c.g, c.b));
+        float sat = (peak - min_c) / max(peak, 1e-5);
+        float dim_mask = 1.0 - smoothstep(0.20, 0.45, peak);
+        float night_pull = night * dim_mask * saturate((sat - 0.28) / 0.35) * 0.90;
+        float indoor_dim = 1.0 - smoothstep(0.06, 0.35, peak);
+        float indoor_pull = (1.0 - night) * indoor_dim * saturate((sat - 0.52) / 0.30) * 0.80;
+        float pull = max(night_pull, indoor_pull);
+        if (pull > 0.01) {
+            float l = dot(c, LUMA);
+            c = lerp(c, l.xxx, pull);
+            peak = max(c.r, max(c.g, c.b));
+            modified = true;
         }
     }
     float knee = max(world[3].a * refl_cap_mult, 0.22);

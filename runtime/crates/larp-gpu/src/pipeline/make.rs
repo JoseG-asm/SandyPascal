@@ -1765,7 +1765,13 @@ fn start(p: &Arc<Pending>, priority: u8) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
+        if priority == REQUESTED {
+            // Wake every parked in-world requested worker so missing on-screen
+            // character/world pipelines drain in parallel instead of queuing behind one busy thread.
+            AVAILABLE.notify_all();
+        } else {
+            AVAILABLE.notify_one();
+        }
     }
 }
 
@@ -1791,7 +1797,7 @@ fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
+        logical.div_ceil(3).clamp(2, 3).max(in_world_worker_cap())
     })
 }
 
@@ -1918,9 +1924,16 @@ fn worker_count() -> (usize, usize) {
         Some(n) => (n, n),
         None => (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
     };
-    let workers = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
-        .ok().and_then(|n| n.trim().parse::<usize>().ok())
-        .map_or(steady, |n| n.clamp(1, while_held.max(1)));
+    // Keep at least `in_world_requested_cap()` worker threads alive after startup
+    // (capped by `while_held`). `LARP_IN_WORLD_PIPELINE_WORKERS` still caps
+    // background `QUEUED` work via `in_world_worker_cap()`, while workers
+    // `bg_cap..req_cap` park at 0% CPU until on-screen `REQUESTED` pipelines
+    // arrive (preventing 700-pipeline backlogs and black/unloaded characters).
+    let workers = if std::env::var_os("LARP_IN_WORLD_PIPELINE_WORKERS").is_some() {
+        in_world_requested_cap().clamp(1, while_held.max(1))
+    } else {
+        steady.max(in_world_requested_cap().min(while_held.max(1)))
+    };
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
 }
@@ -1937,8 +1950,25 @@ fn avail_memory_headroom() -> Option<(u64, u64)> {
 /// [`THROTTLED_WORKERS`] ([`wait_for_commit_headroom`], and offline
 /// [`effective_compile_slots`]).
 const COMMIT_LOW_BYTES: u64 = 2 << 30;
+/// Critical physical RAM headroom under which even worker 1 pauses, leaving
+/// only 1 single compiler active (prevents Intel Arc / 16 GB RAM pagefile thrashing).
+const CRITICAL_PHYS_BYTES: u64 = 1536 << 20;
 /// The workers that keep compiling while memory headroom is low.
 const THROTTLED_WORKERS: usize = 2;
+
+/// Minimum worker index paused at the given `(commit, phys)` headroom.
+/// Returns `usize::MAX` when headroom is healthy, `THROTTLED_WORKERS` (2) when
+/// under 2 GiB, and `1` (single active compiler) when physical free RAM drops
+/// below 1.5 GiB.
+fn headroom_worker_limit(commit: u64, phys: u64) -> usize {
+    if phys < CRITICAL_PHYS_BYTES {
+        1
+    } else if commit < COMMIT_LOW_BYTES || phys < COMMIT_LOW_BYTES {
+        THROTTLED_WORKERS
+    } else {
+        usize::MAX
+    }
+}
 
 /// How many of `max_threads` offline compile threads (`larp` `translate` /
 /// `prepare-shaders --pipelines`) may compile at once with
@@ -1953,30 +1983,33 @@ pub(crate) fn effective_compile_slots(max_threads: usize, commit_headroom: Optio
     }
 }
 
-/// Issue #129 / #239 / PR #209: during bulk first-time pipeline compilation,
-/// cap extra workers (`worker >= 2`) if Windows commit headroom OR available
-/// physical RAM drops below 2 GiB until both recover above 3 GiB (or bulk
-/// compilation ends), preventing OOM / pagefile thrashing without deadlocking
-/// popped jobs.
-pub(super) fn wait_for_commit_headroom(worker: usize, bulk_active: impl Fn() -> bool) {
+/// Issue #129 / #239 / PR #209 + SandyPascal #4 (Intel Arc 16 GB): cap extra
+/// workers (`worker >= 2` below 2 GiB, `worker >= 1` below 1.5 GiB physical RAM)
+/// until headroom recovers, preventing OOM / pagefile thrashing without
+/// deadlocking popped jobs.
+pub(super) fn wait_for_commit_headroom(worker: usize, active: impl Fn() -> bool) {
     const RESUME_BYTES: u64 = 3 << 30;
-    const SAMPLE_STRIDE: u64 = 8;
+    const CRITICAL_RESUME_PHYS_BYTES: u64 = 2560 << 20;
 
     static CHECKS: AtomicU64 = AtomicU64::new(0);
     static THROTTLED: AtomicBool = AtomicBool::new(false);
     static WARNED: AtomicBool = AtomicBool::new(false);
+    static LOW_RAM_PC: OnceLock<bool> = OnceLock::new();
 
-    if worker < THROTTLED_WORKERS {
+    if worker == 0 {
         return;
     }
+    let low_ram = *LOW_RAM_PC.get_or_init(|| total_ram_gib().is_some_and(|gb| gb <= 16));
+    let stride = if low_ram { 2 } else { 8 };
     let already = THROTTLED.load(Ordering::Relaxed);
-    if !already && !CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
+    if !already && !CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(stride) {
         return;
     }
     let Some((mut commit, mut phys)) = avail_memory_headroom() else {
         return;
     };
-    if !already && commit >= COMMIT_LOW_BYTES && phys >= COMMIT_LOW_BYTES {
+    let limit = headroom_worker_limit(commit, phys);
+    if worker < limit {
         return;
     }
     THROTTLED.store(true, Ordering::Relaxed);
@@ -1984,10 +2017,13 @@ pub(super) fn wait_for_commit_headroom(worker: usize, bulk_active: impl Fn() -> 
         tracing::warn!(
             avail_commit_mb = commit >> 20,
             avail_phys_mb = phys >> 20,
-            "host pipeline workers: low Windows memory headroom; throttling bulk compile to 2 workers until memory drains"
+            active_limit = limit,
+            "host pipeline workers: low Windows memory headroom; throttling compile workers until memory drains"
         );
     }
-    while (commit < RESUME_BYTES || phys < RESUME_BYTES) && bulk_active() {
+    let resume_phys = if worker == 1 { CRITICAL_RESUME_PHYS_BYTES } else { RESUME_BYTES };
+    let resume_commit = if worker == 1 { COMMIT_LOW_BYTES } else { RESUME_BYTES };
+    while (commit < resume_commit || phys < resume_phys) && active() {
         std::thread::sleep(Duration::from_millis(100));
         match avail_memory_headroom() {
             Some((c, p)) => {
@@ -2269,6 +2305,7 @@ fn workers() -> bool {
                         sync_worker_priority(bulk, &mut current_bulk);
                         if !bulk {
                             sync_driver_compiler_priority(false);
+                            wait_for_commit_headroom(i, || !leaves(i, steady, startup_active()));
                         } else {
                             wait_for_commit_headroom(i, bulk_building);
                         }
@@ -2447,5 +2484,14 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+
+    #[test]
+    fn headroom_worker_limit_drops_to_one_under_critical_physical_ram() {
+        assert_eq!(headroom_worker_limit(4 * GIB, 4 * GIB), usize::MAX);
+        assert_eq!(headroom_worker_limit(COMMIT_LOW_BYTES - 1, 4 * GIB), THROTTLED_WORKERS);
+        assert_eq!(headroom_worker_limit(4 * GIB, COMMIT_LOW_BYTES - 1), THROTTLED_WORKERS);
+        assert_eq!(headroom_worker_limit(4 * GIB, CRITICAL_PHYS_BYTES - 1), 1);
+        assert_eq!(headroom_worker_limit(0, 0), 1);
     }
 }

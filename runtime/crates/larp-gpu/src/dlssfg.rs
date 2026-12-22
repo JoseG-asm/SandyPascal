@@ -74,6 +74,7 @@
 //! steps aside meanwhile, and DLSS does not take over.
 
 use std::collections::VecDeque;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
@@ -371,9 +372,40 @@ pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
 }
 
+/// Whether FSR frame generation uses HUD-less capture + UI recomposite
+/// (`LARP_FSR_HUDLESS`, default ON). Keeps baked HUD/minimap out of FSR's
+/// optical flow so generated frames stop flickering around static UI.
+fn fsr_hudless_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_FSR_HUDLESS")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Whether the frame-generation pacer uses the high-resolution Windows waitable
+/// timer (`LARP_FSR_PACER_TIMER`, default ON).
+fn fsr_pacer_timer_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_FSR_PACER_TIMER")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
+    })
+}
+
 /// The generator that generates now.
 pub(crate) fn wants_native_inputs() -> bool {
     generated_each() != 0 && running() == Some(Generator::Mvfg)
+}
+
+/// Whether `crate::hudless` should capture the pre-HUD frame colour.
+pub(crate) fn wants_hudless() -> bool {
+    generated_each() != 0
+        && match running() {
+            Some(Generator::Mvfg) => true,
+            Some(Generator::Fsr) => fsr_hudless_on(),
+            _ => false,
+        }
 }
 
 pub fn running() -> Option<Generator> {
@@ -1284,6 +1316,9 @@ impl Presenting {
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
         let waiting = std::mem::take(&mut self.waiting);
+        if !waiting.is_empty() {
+            wake_pacer();
+        }
         for (_, shown) in waiting {
             match shown {
                 Shown::Generated(_) => {
@@ -1510,7 +1545,10 @@ pub(crate) fn present(
         return false;
     }
     let target = wanted();
-    let hudless = crate::hudless::presented(&shown.texture, target.0 == Generator::Mvfg && target.1 != 0 && over.is_empty());
+    let want_hudless = (target.0 == Generator::Mvfg || (target.0 == Generator::Fsr && fsr_hudless_on()))
+        && target.1 != 0
+        && over.is_empty();
+    let hudless = crate::hudless::presented(&shown.texture, want_hudless);
     // DLSS: Streamline generates, presents and paces.
     if target.0 == Generator::Dlss {
         {
@@ -1556,7 +1594,7 @@ pub(crate) fn present(
         p.step = now.duration_since(last);
         // Smooth interval estimate so a single-frame spike does not double the
         // next frame's pacing steps and trigger catch-up sawtooth oscillation.
-        let upper_ms = if generator == Generator::Mvfg { 160 } else { 100 };
+        let upper_ms = if matches!(generator, Generator::Mvfg | Generator::Fsr) { 160 } else { 100 };
         let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(upper_ms));
         static SMOOTH: OnceLock<bool> = OnceLock::new();
         let smooth = *SMOOTH.get_or_init(|| {
@@ -1568,7 +1606,7 @@ pub(crate) fn present(
         if (p.step_count as usize) < p.step_ring.len() {
             p.step_count += 1;
         }
-        p.interval = if generator == Generator::Mvfg && smooth {
+        p.interval = if matches!(generator, Generator::Mvfg | Generator::Fsr) && smooth {
             let med = median_step(&p.step_ring, p.step_count as usize);
             (p.interval * 3 + med) / 4
         } else {
@@ -1698,7 +1736,31 @@ pub(crate) fn present(
                     forward,
                 };
                 failure = match &feature.context {
-                    Context::Fsr(context) => context.generate(list, &frame),
+                    Context::Fsr(context) => {
+                        let bare = if fsr_hudless_on() {
+                            hudless.as_ref().filter(|h| {
+                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
+                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format) && crate::mvfg::interface_ready()
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(bare) = bare {
+                            list.ResourceBarrier(&[transition(bare, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST)]);
+                        }
+                        let fsr_frame = crate::fsrfg::Frame {
+                            picture: bare.unwrap_or(frame.picture),
+                            ..frame
+                        };
+                        let result = context.generate(list, &fsr_frame);
+                        if let Some(bare) = bare {
+                            let result = result.and_then(|()| crate::mvfg::interface(list, frame.picture, bare, &pictures.generated, size, format));
+                            list.ResourceBarrier(&[transition(bare, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                            result
+                        } else {
+                            result
+                        }
+                    }
                     Context::Mvfg(context) => {
                         let bare = hudless.as_ref().filter(|h| {
                             let (a,b) = (h.GetDesc(), pictures.kept.GetDesc());
@@ -1781,7 +1843,7 @@ pub(crate) fn present(
     }
     p.waiting.push_back((now + step * each, Shown::Kept));
     drop(presenting);
-    WAITING.notify_one();
+    wake_pacer();
     true
 }
 
@@ -2217,36 +2279,147 @@ pub(crate) fn before_resize() {
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
-    p.waiting.clear();
+    if !p.waiting.is_empty() {
+        p.waiting.clear();
+        wake_pacer();
+    }
     p.anew = true;
     p.earlier = None;
     p.wait();
+}
+
+const DEFAULT_FG_SPIN_US: u64 = 300;
+const MAX_FG_SPIN_US: u64 = 3000;
+
+fn parse_fg_spin_us(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_FG_SPIN_US, |us| us.min(MAX_FG_SPIN_US))
+}
+
+fn fg_spin_margin() -> Duration {
+    static MARGIN: OnceLock<Duration> = OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        let raw = std::env::var("LARP_FG_SPIN_US").ok();
+        let us = parse_fg_spin_us(raw.as_deref());
+        if raw.is_some() {
+            tracing::info!(spin_us = us, "frame generation pacer: spin tail configured (LARP_FG_SPIN_US)");
+        }
+        Duration::from_micros(us)
+    })
+}
+
+static PACER_TIMER: OnceLock<Option<PacerTimer>> = OnceLock::new();
+
+fn wake_pacer() {
+    if let Some(Some(timer)) = PACER_TIMER.get() {
+        timer.wake();
+    }
+    WAITING.notify_one();
+}
+
+struct PacerTimer {
+    timer: OwnedHandle,
+    wake: OwnedHandle,
+}
+
+impl PacerTimer {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::*;
+        // SAFETY: unnamed auto-reset objects, each fresh handle owned once.
+        unsafe {
+            let raw = CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+            );
+            if raw.is_null() {
+                return None;
+            }
+            let timer = OwnedHandle::from_raw_handle(raw);
+            let raw = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            if raw.is_null() {
+                return None;
+            }
+            Some(Self { timer, wake: OwnedHandle::from_raw_handle(raw) })
+        }
+    }
+
+    fn wake(&self) {
+        // SAFETY: the owned event stays live for the call. Auto-reset also
+        // covers a wake between dropping PRESENTING and entering the wait.
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(self.wake.as_raw_handle()) };
+    }
+
+    fn wait_until(&self, at: Instant) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{SetWaitableTimer, WaitForMultipleObjects};
+        let handles = [self.timer.as_raw_handle(), self.wake.as_raw_handle()];
+        let left = at.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        let ticks = -(left.as_nanos().div_ceil(100) as i64);
+        let timeout = (left.as_millis().min(u128::from(u32::MAX - 50)) as u32) + 50;
+        // SAFETY: both handles outlive the synchronous wait and only the pacer arms it.
+        unsafe {
+            if SetWaitableTimer(handles[0], &ticks, 0, None, std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            let result = WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout);
+            result == WAIT_OBJECT_0 || result == WAIT_OBJECT_0 + 1
+        }
+    }
 }
 
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
+    // SAFETY: only adjust this worker's priority.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+    let mut timer = if fsr_pacer_timer_on() {
+        PACER_TIMER.get_or_init(PacerTimer::new).as_ref()
+    } else {
+        None
+    };
+    let spin = fg_spin_margin();
     let mut presenting = held(&PRESENTING);
     loop {
-        let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
-        presenting = match due {
-            None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
-            Some(at) => {
-                let now = Instant::now();
-                if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
-                } else {
-                    if let Some(p) = presenting.as_mut()
-                        && let Some((_, shown)) = p.waiting.pop_front()
-                    {
-                        let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown);
-                    }
-                    presenting
-                }
-            }
+        let Some(at) = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at)) else {
+            presenting = WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
+            continue;
         };
+        let now = Instant::now();
+        if now < at {
+            let sleep = (at - now).saturating_sub(spin);
+            if sleep.is_zero() {
+                // Instant uses QPC on Windows. Never spin while holding PRESENTING.
+                drop(presenting);
+                while Instant::now() < at {
+                    std::hint::spin_loop();
+                }
+            } else if let Some(clock) = timer {
+                drop(presenting);
+                if !clock.wait_until(now + sleep) {
+                    timer = None;
+                }
+            } else {
+                presenting = WAITING.wait_timeout(presenting, sleep).unwrap_or_else(|e| e.into_inner()).0;
+                continue;
+            }
+            presenting = held(&PRESENTING);
+            continue;
+        }
+        if let Some(p) = presenting.as_mut()
+            && let Some((_, shown)) = p.waiting.pop_front()
+        {
+            let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+            p.show(host, shown);
+        }
     }
 }
 
@@ -2336,5 +2509,47 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn pacer_timer_waits_and_consumes_one_wake_even_before_arming() {
+        use super::{Instant, PacerTimer};
+        let Some(timer) = PacerTimer::new() else { return };
+        timer.wake();
+        let distant = Instant::now() + Duration::from_secs(5);
+        assert!(timer.wait_until(distant));
+        assert!(Instant::now() < distant);
+        let due = Instant::now() + Duration::from_millis(5);
+        assert!(timer.wait_until(due));
+        assert!(Instant::now() >= due);
+    }
+
+    #[test]
+    fn pacer_timer_shutdown_interrupts_outstanding_wait() {
+        use super::{Instant, PacerTimer};
+        let Some(timer) = PacerTimer::new() else { return };
+        std::thread::scope(|scope| {
+            let (ready, start) = std::sync::mpsc::channel();
+            let timer = &timer;
+            let worker = scope.spawn(move || {
+                let due = Instant::now() + Duration::from_secs(5);
+                ready.send(()).unwrap();
+                assert!(timer.wait_until(due));
+                assert!(Instant::now() < due);
+            });
+            start.recv().unwrap();
+            timer.wake();
+            worker.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn pacer_spin_is_bounded_and_can_be_disabled() {
+        use super::parse_fg_spin_us;
+        assert_eq!(parse_fg_spin_us(None), 300);
+        assert_eq!(parse_fg_spin_us(Some("bad")), 300);
+        assert_eq!(parse_fg_spin_us(Some("0")), 0);
+        assert_eq!(parse_fg_spin_us(Some(" 1200 ")), 1200);
+        assert_eq!(parse_fg_spin_us(Some("9999")), 3000);
     }
 }
